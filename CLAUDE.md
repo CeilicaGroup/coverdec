@@ -6,6 +6,29 @@
 
 CoverDec: internal production-management platform for a custom decorative-lighting workshop (3 sister companies sharing one plant, ~5 production staff). Replaces manual weekly planning (paper/HTML), a Google Sheets hours log, and Excel-based factory tracking. Full business context: [`docs/Proyecto.md`](docs/Proyecto.md). Architecture deep-dive: [`docs/architecture.md`](docs/architecture.md) (note: that doc calls the tenant field "empresa" — in the actual schema/code it is **`Nave`** / `naveId`, see below).
 
+## Agentes (`.claude/agents/`)
+
+**Todas las tareas pasan por el agente `pm`, que las reparte** (decisión de Dani, 11/11/2026). Sin excepción: también
+los fallos que reporta el cliente y las tareas pequeñas. El agente principal no empieza a programar sin el reparto del
+`pm`. Después delega en el agente que el `pm` asigne (`frontend`, `backend`, `designer`, `ia`...) y pasa solo las
+validaciones que el `pm` haya marcado (`esceptico`, `qa`, `blue-team`, `red-team`).
+
+Los agentes vienen de `plantilla-software`. CoverDec es anterior a la plantilla, así que cuando un agente cita algo de
+ella, aquí significa:
+
+| En la plantilla | En CoverDec |
+|---|---|
+| `cliente/ALCANCE.md`, `cliente/TAREAS.md` | [`docs/Proyecto.md`](docs/Proyecto.md) y la petición del cliente |
+| `pruebas/` (Vitest) | `*.test.ts(x)` junto al código; `*.int.test.ts` para integración (ver «Integration tests») |
+| `app/globals.css` | `src/app/globals.css` |
+| `herramientas/` (`revisar_pr.py`, `actualizar.py`) | No existe: revisa el diff a mano (`git diff`) |
+| Rama `pruebas` y su CI | No hay CI: se trabaja en `main` y las pruebas se pasan en local |
+
+**Regla de economía (obligatoria, Dani)**: **muy bien testeado, pero ejecutado lo mínimo.** Los tests se escriben a
+fondo, con TDD (primero la prueba que falla), pero se ejecutan pocas veces: los de la parte tocada, una vez al cerrar
+la tarea. La suite entera, solo antes de desplegar. Todo fallo corregido lleva su prueba de regresión. Si una validación
+se salta por esta regla, se dice en una línea al cerrar la tarea.
+
 ## Commands
 
 ```bash
@@ -79,6 +102,8 @@ Feature flags for solver rollout (`PLANNING_SOLVER_ENABLE_COMPONENT_PARTITION`, 
 `src/worker/notifications.ts` runs standalone (`npm run worker:notifications`, `tsx`), separate from the Next.js process — not invoked from within request handling.
 
 ### Deploy
+
+Production runs directly on the client's server with `docker-compose.yml` (no Coolify): in the repo folder, `git pull origin main` then `docker compose up -d --build web` (`--build` without `web` if the solver changed).
 
 Docker multi-stage, `output: "standalone"`. The container CMD runs `prisma migrate deploy` before `node server.js` — if an orchestrator (e.g. Coolify) overrides the start command to just `node server.js`, migrations silently don't run and the dashboard fails with a masked Next.js production error. See [`docs/deploy.md`](docs/deploy.md) for required env vars (`DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `NEXT_PUBLIC_BETTER_AUTH_URL`, `PLANNING_SOLVER_URL`).
 
