@@ -10,7 +10,20 @@ const log = childLogger({ module: "work-orders.apply-work-order-executors" });
 type Db = Prisma.TransactionClient | typeof prisma;
 
 /** El elegido ya está ocupado (otra tarea o ausencia) en las franjas de la OT. */
-export class ExecutorConflictError extends Error {}
+export class ExecutorConflictError extends Error {
+  constructor(
+    readonly personId: string,
+    label: string,
+    readonly reason: string,
+  ) {
+    super(`${label} ${reason}.`);
+  }
+}
+
+/** Día de planning (medianoche UTC) en dd/mm/aaaa. */
+function formatPlanningDay(date: Date): string {
+  return date.toISOString().slice(0, 10).split("-").reverse().join("/");
+}
 
 export interface ExecutorTaskRow {
   id: string;
@@ -28,6 +41,7 @@ export interface ExecutorTask {
   id: string;
   naveId: string;
   process: string;
+  requiredWorkers: number;
   assignments: ExecutorTaskRow[];
 }
 
@@ -42,6 +56,7 @@ export async function loadOpenTasksWithAssignments(
       id: true,
       naveId: true,
       process: true,
+      requiredWorkers: true,
       assignments: {
         where: planningIds ? { planningId: { in: planningIds } } : {},
         select: {
@@ -115,9 +130,9 @@ async function assertExecutorsNotDoubleBooked(
       row.startSlot < prev.endSlot
     ) {
       throw new ExecutorConflictError(
-        `${row.person.iniciales} ya tiene otra tarea planificada a esa hora el ${row.date
-          .toISOString()
-          .slice(0, 10)}.`,
+        row.personId,
+        row.person.iniciales,
+        `ya tiene otra tarea a esa hora el ${formatPlanningDay(row.date)}`,
       );
     }
   }
@@ -135,11 +150,13 @@ async function assertAddedExecutorsNotAbsent(
       personId: { in: personIds },
       OR: dates.map((d) => ({ date: { lte: d }, endDate: { gte: d } })),
     },
-    select: { date: true, person: { select: { iniciales: true } } },
+    select: { personId: true, person: { select: { iniciales: true } } },
   });
   if (absence) {
     throw new ExecutorConflictError(
-      `${absence.person.iniciales} tiene una ausencia en los días planificados de esta OT.`,
+      absence.personId,
+      absence.person.iniciales,
+      "tiene una ausencia en los días planificados de esta OT",
     );
   }
 }
@@ -202,12 +219,21 @@ export async function applyExecutorsToPlannedTasks(
   await assertAddedExecutorsNotAbsent(tx, [...addedPersonIds], [...addedDates.values()]);
 }
 
+async function labelsOf(tasks: ExecutorTask[]): Promise<string> {
+  const people = await prisma.person.findMany({
+    where: { id: { in: tasks.flatMap((t) => t.assignments.map((a) => a.personId)) } },
+    select: { iniciales: true },
+    orderBy: { iniciales: "asc" },
+  });
+  return people.map((p) => p.iniciales).join(", ");
+}
+
 /**
  * Tras generar planning(s): aplica los operarios guardados en las OT cuyas
  * tareas acaban de recibir franjas del solver (no manuales). El responsable ya
  * llega como dueño al solver; aquí se añade el apoyo. Solo lo que se acaba de
- * regenerar (esos plannings, desde `from`): lo anterior y otras semanas no se tocan. Lo que no se pueda aplicar no
- * tumba el planning: vuelve como aviso.
+ * regenerar (esos plannings, desde `from`): lo anterior y otras semanas no se
+ * tocan. Lo que no se pueda aplicar no tumba el planning: vuelve como aviso.
  */
 export async function applyStoredWorkOrderExecutors(
   planningIds: string[],
@@ -245,9 +271,16 @@ export async function applyStoredWorkOrderExecutors(
       await loadOpenTasksWithAssignments(prisma, wo.id, planningIds),
       from,
     ).filter((t) => t.assignments.length > 0);
-    if (tasks.some((t) => !t.assignments.some((a) => a.personId === responsable.personId))) {
+    const withoutResponsable = tasks.filter(
+      (t) => !t.assignments.some((a) => a.personId === responsable.personId),
+    );
+    if (withoutResponsable.length > 0) {
       warnings.push(
-        `OT ${wo.number}: no se pudo planificar con ${responsable.person.iniciales} (sin hueco o ausente); revisa sus operarios.`,
+        withoutResponsable.every((t) => t.requiredWorkers > 1)
+          ? `${wo.number}: el planificador reparte las tareas de varios operarios a la vez sin mirar los elegidos (${wo.executors
+              .map((e) => e.person.iniciales)
+              .join(", ")}); ha puesto a ${await labelsOf(withoutResponsable)}.`
+          : `${wo.number}: no se pudo planificar con ${responsable.person.iniciales} (sin hueco o ausente); revisa sus operarios.`,
       );
       continue;
     }
@@ -256,7 +289,18 @@ export async function applyStoredWorkOrderExecutors(
     } catch (err) {
       const message = getErrorMessage(err);
       log.warn({ workOrderId: wo.id, personIds, err: message }, "stored executors not applied");
-      warnings.push(`OT ${wo.number}: no se aplicaron sus operarios. ${message}`);
+      const onlyResponsable = tasks.every((t) =>
+        t.assignments.every((a) => a.personId === responsable.personId),
+      );
+      const missing =
+        err instanceof ExecutorConflictError && err.personId !== responsable.personId && onlyResponsable
+          ? wo.executors.find((e) => e.personId === err.personId)
+          : undefined;
+      warnings.push(
+        missing
+          ? `${wo.number}: Solo se ha planificado a ${responsable.person.iniciales}; falta ${missing.person.iniciales}: ${(err as ExecutorConflictError).reason}.`
+          : `${wo.number}: no se aplicaron sus operarios. ${message}`,
+      );
     }
   }
   return warnings;

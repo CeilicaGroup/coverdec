@@ -31,6 +31,7 @@ import type {
   PersonScheduleOverrideInput,
 } from "./engine/slots/person-schedule";
 import type { DeferredPlanningTask, SolverInput } from "./engine/solver-types";
+import type { WorkOrderPair } from "./pair-work-orders";
 import { clipBusySlots, freeHoursInWeek } from "./person-availability";
 import type { ReplanScope } from "./replan-scope";
 import { taskChainKey } from "./task-chain-key";
@@ -63,10 +64,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** Lun–sáb: el sábado solo tiene filas en semanas con sábado laborable. */
 const MAX_WEEK_DAYS = 6;
 
-/** Responsable elegido a mano de cada OT abierta. */
-async function loadManualOwnerByWorkOrderId(
+/** Operarios elegidos a mano de cada OT abierta; el primero es el responsable. */
+async function loadExecutorsByWorkOrderId(
   tasks: { workOrderId: string | null; workOrder: { status: string } | null }[],
-): Promise<Map<string, string>> {
+): Promise<Map<string, string[]>> {
   const workOrderIds = [
     ...new Set(
       tasks
@@ -74,12 +75,17 @@ async function loadManualOwnerByWorkOrderId(
         .map((t) => t.workOrderId!),
     ),
   ];
-  if (workOrderIds.length === 0) return new Map();
+  const byWorkOrder = new Map<string, string[]>();
+  if (workOrderIds.length === 0) return byWorkOrder;
   const rows = await prisma.workOrderExecutor.findMany({
-    where: { workOrderId: { in: workOrderIds }, position: 0 },
+    where: { workOrderId: { in: workOrderIds } },
+    orderBy: { position: "asc" },
     select: { workOrderId: true, personId: true },
   });
-  return new Map(rows.map((r) => [r.workOrderId, r.personId]));
+  for (const r of rows) {
+    byWorkOrder.set(r.workOrderId, [...(byWorkOrder.get(r.workOrderId) ?? []), r.personId]);
+  }
+  return byWorkOrder;
 }
 
 function isTaskHalfDone(task: {
@@ -160,6 +166,8 @@ export interface LoadedSolverInput extends SolverInput {
   ownerWarnings: string[];
   /** Tareas con procesos posteriores ya colocados antes de esta semana. */
   overtakenTaskIds: string[];
+  /** OT con dos operarios elegidos. */
+  workOrderPairs: WorkOrderPair[];
 }
 
 export async function loadSolverInput(args: {
@@ -316,11 +324,11 @@ export async function loadSolverInput(args: {
     };
 
   const taskIds = tasksRaw.map((task) => task.id);
-  const [doneHoursByTask, doneHoursByTaskPerson, manualOwnerByWorkOrder, personLabels] =
+  const [doneHoursByTask, doneHoursByTaskPerson, executorsByWorkOrder, personLabels] =
     await Promise.all([
       loadDoneHoursByTaskIds(prisma, taskIds, now),
       loadDoneHoursByTaskPerson(prisma, taskIds, now),
-      loadManualOwnerByWorkOrderId(tasksRaw),
+      loadExecutorsByWorkOrderId(tasksRaw),
       prisma.person.findMany({ select: { id: true, iniciales: true } }),
     ]);
   const coveredHoursByTask = args.scope.coveredHoursByTask;
@@ -603,7 +611,9 @@ export async function loadSolverInput(args: {
   const { ownerByTask, blockedTaskIds, warnings: ownerWarnings } = chooseOwners({
     tasks: tasksRaw,
     pendingTaskIds: engineTaskIds,
-    manualOwnerByWorkOrder,
+    manualOwnerByWorkOrder: new Map(
+      [...executorsByWorkOrder].map(([workOrderId, ids]) => [workOrderId, ids[0]!]),
+    ),
     doneHoursByTaskPerson,
     plannedRows: [...args.scope.outside, ...args.scope.kept, ...args.scope.replaced],
     today,
@@ -757,6 +767,9 @@ export async function loadSolverInput(args: {
     blockedTasks,
     ownerWarnings,
     overtakenTaskIds,
+    workOrderPairs: [...executorsByWorkOrder].flatMap(([workOrderId, [responsibleId, supportId]]) =>
+      responsibleId && supportId ? [{ workOrderId, responsibleId, supportId }] : [],
+    ),
   };
 }
 

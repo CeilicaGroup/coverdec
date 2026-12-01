@@ -39,7 +39,7 @@ describe("chooseOwners", () => {
     const result = choose({ doneHoursByTaskPerson: done, plannedRows: [planned("t2", "ana", "2026-05-06")] });
     expect(result.ownerByTask).toEqual(new Map([["t2", "bea"]]));
     expect(result.warnings).toEqual([
-      "OT OT0001-2026: han trabajado o están planificados varios operarios (BEA, ANA); lo pendiente va a BEA.",
+      "OT0001-2026: han trabajado o están planificados varios operarios (BEA, ANA); lo pendiente va a BEA.",
     ]);
   });
 
@@ -56,7 +56,7 @@ describe("chooseOwners", () => {
   ])("si el primero %s, pasa al siguiente y avisa", (_name, extra) => {
     const result = choose({ doneHoursByTaskPerson: done, ...extra });
     expect(result.ownerByTask.get("t2")).toBe("ana");
-    expect(result.warnings).toEqual(["OT OT0001-2026: BEA no puede esta semana; lo pendiente pasa a ANA."]);
+    expect(result.warnings).toEqual(["OT0001-2026: BEA no puede esta semana; lo pendiente pasa a ANA."]);
   });
 
   it("si no puede ninguno, lo reparte el solver", () => {

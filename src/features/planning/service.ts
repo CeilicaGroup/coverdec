@@ -32,6 +32,7 @@ import {
 import { buildWorkOrderIdByTaskId } from "@/features/work-orders/planning";
 import { applyStoredWorkOrderExecutors } from "@/features/work-orders/apply-work-order-executors";
 import { planningHorizonDays } from "./saturday";
+import { planSupportSlots, solveWithPairs } from "./pair-work-orders";
 import type { EngineAssignment } from "./engine/types";
 import {
   buildAdHocPlanningAssignmentsForNaves,
@@ -238,11 +239,12 @@ export async function generateGlobalPlanning(args: {
 
   const solveStarted = Date.now();
   let result;
+  let solvedTasks = engineInput.tasks;
   try {
-    result =
+    ({ result, tasks: solvedTasks } =
       engineInput.tasks.length === 0
-        ? EMPTY_SOLVER_RESULT
-        : await runPlanningEngine(engineInput);
+        ? { result: EMPTY_SOLVER_RESULT, tasks: engineInput.tasks }
+        : await solveWithPairs(engineInput, engineInput.workOrderPairs, runPlanningEngine));
   } catch (err) {
     if (err instanceof SolverInfeasibleError) {
       throw await planningErrorFromSolverInfeasible(err);
@@ -264,7 +266,7 @@ export async function generateGlobalPlanning(args: {
   );
 
   // Solo se valida lo nuevo: lo que se conserva es historia o decisión manual y no se toca.
-  const limitByTaskId = buildTaskWorkerLimitMap(engineInput.tasks);
+  const limitByTaskId = buildTaskWorkerLimitMap(solvedTasks);
   const workOrderIdByTaskId = buildWorkOrderIdByTaskId(engineInput.tasks);
   assertSingleWorkerPerTask(result.assignments, { limitByTaskId });
   assertSingleWorkerPerWorkOrder(
@@ -279,7 +281,14 @@ export async function generateGlobalPlanning(args: {
       naveIds,
       weekStart,
       firstSchedulableDayIndex: engineInput.firstSchedulableDayIndex,
-      occupied: [...result.assignments, ...scope.kept],
+      occupied: [
+        ...result.assignments,
+        ...scope.kept,
+        // Lo que ocupará el apoyo de las OT de dos (applyStoredWorkOrderExecutors).
+        ...planSupportSlots(result.assignments, solvedTasks, engineInput.workOrderPairs).flatMap((p) =>
+          p.collides ? [] : p.slots,
+        ),
+      ],
       alreadyPlannedTaskIds: new Set(),
       ignoreFutureDrafts: args.clearFutureDrafts,
       now: scope.now,
@@ -320,6 +329,12 @@ export async function generateGlobalPlanning(args: {
     }
     assignmentsByNaveId.get(naveId)?.push(assignment);
   }
+
+  // Imprevistas y OT resueltas ya con sus dos operarios (la elección, como al aplicarla después).
+  const overrideTaskIds = new Set([
+    ...adHocTaskIds,
+    ...solvedTasks.filter((t, i) => t !== engineInput.tasks[i]).map((t) => t.id),
+  ]);
 
   const perNave: NavePlanningResult[] = [];
   await prisma.$transaction(
@@ -372,7 +387,7 @@ export async function generateGlobalPlanning(args: {
               hours: assignment.hours,
               process: assignment.process,
               isAfternoon: assignment.isAfternoon,
-              isOverride: adHocTaskIds.has(assignment.taskId),
+              isOverride: overrideTaskIds.has(assignment.taskId),
             })),
           });
         }

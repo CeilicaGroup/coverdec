@@ -6,7 +6,7 @@ import { IMPREVISTAS_POOL_PROJECT_CODE } from "@/features/ad-hoc/imprevistas-poo
 import { publishPlanningAction } from "@/features/planning/actions";
 import { setAbsence } from "@/features/people/actions";
 import { setWorkOrderExecutors } from "@/features/work-orders/set-work-order-executors";
-import { useGreedySolver } from "@/test/integration/fake-solver";
+import { useGreedySolver, type SolverResponse } from "@/test/integration/fake-solver";
 import { buildWorld, createPlannableLamp, loginAs, unwrap, type World } from "@/test/integration/world";
 import {
   before,
@@ -31,6 +31,7 @@ import {
   taskOf,
 } from "@/test/integration/replan";
 
+const realFetch = globalThis.fetch;
 const MONDAY = S;
 const TUESDAY = day(S, 1);
 const WEDNESDAY = day(S, 2);
@@ -157,7 +158,7 @@ describe("el historial de una OT no impide replanificar lo pendiente", () => {
     expect(people(pending)).toEqual([bea]);
     expect(hours(pending)).toBe(1.5);
     expect(from(await rowsOf(ens(a!).id), WEDNESDAY)).toEqual([]);
-    expect(job.warnings.join("\n")).toMatch(/OT .*BEA/);
+    expect(job.warnings.join("\n")).toMatch(/OT.*BEA/);
     await publish(S);
   });
 
@@ -169,7 +170,7 @@ describe("el historial de una OT no impide replanificar lo pendiente", () => {
     const pending = from(await rowsOf(ens(b!).id), WEDNESDAY);
     expect(people(pending)).toEqual([ana]);
     expect(hours(pending)).toBe(1.5);
-    expect(job.warnings.join("\n")).toMatch(/OT .*BEA.*ANA/);
+    expect(job.warnings.join("\n")).toMatch(/OT.*BEA.*ANA/);
   });
 
   it("si quien la llevaba ya no está activo, va a otro con la especialidad", async () => {
@@ -191,12 +192,12 @@ describe("el historial de una OT no impide replanificar lo pendiente", () => {
     expect(ofTask(rows, ens(a!).id)).toEqual([]);
     expect(ofTask(rows, ens(b!).id)).toEqual([]);
     expect(people(ofTask(rows, ens(other!).id))).toEqual([ana]);
-    expect(job.warnings.join("\n")).toMatch(/OT .*BEA.*no está disponible/);
+    expect(job.warnings.join("\n")).toMatch(/OT.*BEA.*no está disponible/);
 
     // Aunque no quede nada más que planificar, sigue siendo un aviso.
     await complete(world.users.ana.email, ens(other!).id);
     const alone = await generate(S, { planFromDate: iso(WEDNESDAY) });
-    expect(alone.warnings.join("\n")).toMatch(/OT .*BEA.*no está disponible/);
+    expect(alone.warnings.join("\n")).toMatch(/OT.*BEA.*no está disponible/);
   });
 
   it("una OT con chapas (dos a la vez) y fichajes de ambos se replanifica para los dos", async () => {
@@ -273,7 +274,7 @@ describe("OT de dos operarios", () => {
     setClock(WEDNESDAY, 6);
     for (const pass of [1, 2]) {
       const job = await generate(S, { planFromDate: iso(WEDNESDAY) });
-      expect(job.warnings.filter((w) => w.startsWith("OT "))).toEqual([]);
+      expect(job.warnings.filter((w) => w.startsWith("OT"))).toEqual([]);
       const rows = await rowsOf();
       expect(before(rows, WEDNESDAY)).toEqual(before(initial, WEDNESDAY));
       const pending = from(rows, WEDNESDAY);
@@ -300,7 +301,7 @@ describe("OT de dos operarios", () => {
     setClock(WEDNESDAY, 6);
     const job = await generate(S, { planFromDate: iso(WEDNESDAY) });
     expect(from(await rowsOf(), WEDNESDAY)).toEqual([]);
-    expect(job.warnings.join(" / ")).toMatch(/OT .*ANA \(elegido a mano\) no está disponible/);
+    expect(job.warnings.join(" / ")).toMatch(/OT.*ANA \(elegido a mano\) no está disponible/);
   });
 });
 
@@ -406,6 +407,28 @@ describe("chapas con operarios elegidos", () => {
   });
 });
 
+describe("chapas con un responsable elegido que el solver no pone", () => {
+  it("el aviso no dice que no tenga hueco", async () => {
+    await prisma.elementTypeProcess.updateMany({ where: { process: "ENSAMBLAJE" }, data: { requiredWorkers: 2 } });
+    await prisma.person.create({
+      data: {
+        iniciales: "AAD",
+        alias: "AAD",
+        color: "#000000",
+        personNaves: { create: { naveId: world.naves.n1.id } },
+        specialties: { create: { process: "ENSAMBLAJE", isPrimary: true } },
+      },
+    });
+    const [lamp] = await assemblyOnly(["Hotel A"], 4);
+    await choose(lamp!, [bea, ana]); // el solver falso coge a AAD y ANA
+    setClock(MONDAY, 6);
+    const { number } = await prisma.workOrder.findUniqueOrThrow({ where: { id: ens(lamp!).workOrderId! } });
+    expect((await generate(S, { planFromDate: iso(MONDAY) })).warnings).toEqual([
+      `${number}: el planificador reparte las tareas de varios operarios a la vez sin mirar los elegidos (BEA, ANA); ha puesto a AAD, ANA.`,
+    ]);
+  });
+});
+
 describe("si el planning cambia mientras se calcula, no se guarda nada", () => {
   const CHANGED = /El planning ha cambiado mientras se calculaba\. Vuelve a generarlo\./;
 
@@ -507,6 +530,107 @@ describe("imprevistas", () => {
       expect(hours(from(rows, WEDNESDAY)), `pasada ${pass}`).toBe(4);
       expectNoOverlaps(await rowsOf());
     }
+  });
+});
+
+describe("el apoyo de una OT no se pierde por un choque evitable", () => {
+  /** El solver coloca a Ana (OT de dos, con Bea) y a Bea (su propia OT) a la misma hora. */
+  async function collidingWorkOrders() {
+    const [pair] = await assemblyOnly(["Hotel A"], 4);
+    const [own] = await assemblyOnly(["Hotel B"], 4);
+    await choose(pair!, [ana, bea]);
+    await choose(own!, [bea]);
+    const { number } = await prisma.workOrder.findUniqueOrThrow({ where: { id: ens(pair!).workOrderId! } });
+    setClock(MONDAY, 6);
+    return { pair: ens(pair!).id, own: ens(own!).id, number };
+  }
+
+  it("se vuelve a calcular reservando a los dos: la pareja y la otra OT quedan planificadas", async () => {
+    const { pair, own } = await collidingWorkOrders();
+    const requests = useGreedySolver();
+    for (const pass of [1, 2]) {
+      requests.length = 0;
+      const job = await generate(S, { planFromDate: iso(MONDAY) });
+      expect(requests, `pasada ${pass}`).toHaveLength(2);
+      expect(job.warnings).toEqual([]);
+      const rows = await rowsOf();
+      expect(hours(ofTask(rows, pair))).toBe(8);
+      expect(slots(ofTask(rows, pair), ana)).toEqual(slots(ofTask(rows, pair), bea));
+      expect(people(ofTask(rows, own))).toEqual([bea]);
+      expect(hours(ofTask(rows, own))).toBe(4);
+      expect(rows.every((r) => r.process === "ENSAMBLAJE")).toBe(true);
+      expectNoOverlaps(rows);
+    }
+    await publish(S);
+  });
+
+  it.each([
+    ["falla", () => new Response("caído", { status: 500 })],
+    ["deja más horas sin colocar", (r: SolverResponse) => ({ ...r, assignments: [], unscheduledHours: 8 })],
+  ])("si el segundo cálculo %s, se queda el primero y el aviso dice quién falta y por qué", async (_name, second) => {
+    const { pair, own, number } = await collidingWorkOrders();
+    useGreedySolver((r, call) => (call === 1 ? r : second(r)));
+    const job = await generate(S, { planFromDate: iso(MONDAY) });
+    const rows = await rowsOf();
+    expect(people(ofTask(rows, pair))).toEqual([ana]);
+    expect(people(ofTask(rows, own))).toEqual([bea]);
+    const date = iso(MONDAY).split("-").reverse().join("/");
+    expect(job.warnings).toEqual([
+      `${number}: Solo se ha planificado a ANA; falta BEA: ya tiene otra tarea a esa hora el ${date}.`,
+    ]);
+  });
+
+  it("sin choque no se calcula dos veces", async () => {
+    const [pair] = await assemblyOnly(["Hotel A"], 4);
+    await choose(pair!, [ana, bea]);
+    setClock(MONDAY, 6);
+    const requests = useGreedySolver();
+    await generate(S, { planFromDate: iso(MONDAY) });
+    expect(requests).toHaveLength(1);
+    expect(people(await rowsOf())).toEqual([ana, bea].sort());
+  });
+
+  it("una imprevista del apoyo no le quita el hueco de la OT", async () => {
+    await adHocPool();
+    const [pair] = await assemblyOnly(["Hotel A"], 4);
+    await choose(pair!, [ana, bea]);
+    setClock(MONDAY, 6);
+    await loginAs(world.users.jefe.email);
+    const { taskId } = unwrap(
+      await createAdHocTask({
+        projectId: pair!.projectId,
+        personIds: [bea],
+        estimatedHours: 2,
+        notes: "Rehacer embalaje",
+        internalNotes: "Golpe en transporte",
+      }),
+    );
+    const job = await generate(S, { planFromDate: iso(MONDAY) });
+    expect(job.warnings).toEqual([]);
+    const rows = await rowsOf();
+    expect(people(ofTask(rows, ens(pair!).id))).toEqual([ana, bea].sort());
+    expect(hours(ofTask(rows, taskId))).toBe(2);
+    expectNoOverlaps(rows);
+  });
+
+  it("el solver real acepta la reserva de los dos", async () => {
+    const { pair, own } = await collidingWorkOrders();
+    const requests = useGreedySolver((r, call) =>
+      call === 1
+        ? r
+        : realFetch(`${process.env.PLANNING_SOLVER_URL}/solve`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(requests.at(-1)),
+          }),
+    );
+    const job = await generate(S, { planFromDate: iso(MONDAY) });
+    expect(job.warnings).toEqual([]);
+    const rows = await rowsOf();
+    expect(hours(ofTask(rows, pair))).toBe(8);
+    expect(slots(ofTask(rows, pair), ana)).toEqual(slots(ofTask(rows, pair), bea));
+    expect(hours(ofTask(rows, own))).toBe(4);
+    expectNoOverlaps(rows);
   });
 });
 

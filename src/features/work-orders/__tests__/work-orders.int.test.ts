@@ -423,7 +423,7 @@ describe("elegir ejecutores de una OT planificada", () => {
         .map((r) => `${r.date.toISOString()}|${r.startSlot}-${r.endSlot}|${r.hours}`)
         .sort();
     const generated = await planWeek();
-    expect(generated.warnings.filter((w) => /OT /.test(w))).toEqual([]);
+    expect(generated.warnings.filter((w) => /OT/.test(w))).toEqual([]);
     const after = await rowsOf([cncTask.id]);
     expect(slots(after, world.people.ana.id).length).toBeGreaterThan(0);
     expect(slots(after, world.people.bea.id)).toEqual(slots(after, world.people.ana.id));
@@ -432,7 +432,7 @@ describe("elegir ejecutores de una OT planificada", () => {
 
     // Regenerar vuelve a aplicar la elección (los dos operarios, mismas horas), no conserva las franjas.
     const regenerated = await planWeek();
-    expect(regenerated.warnings.filter((w) => /OT /.test(w))).toEqual([]);
+    expect(regenerated.warnings.filter((w) => /OT/.test(w))).toEqual([]);
     const again = await rowsOf([cncTask.id]);
     const hoursOf = (rows: PlanningAssignment[], personId: string) =>
       rows.filter((r) => r.personId === personId).reduce((sum, r) => sum + r.hours, 0);
@@ -457,7 +457,7 @@ describe("elegir ejecutores de una OT planificada", () => {
     unwrap(await setAbsence({ personId: world.people.bea.id, date: cncDay, endDate: cncDay, mode: "range", reason: "Médico" }));
 
     const generated = await planWeek();
-    expect(generated.warnings.some((w) => /BEA tiene una ausencia/.test(w))).toBe(true);
+    expect(generated.warnings.some((w) => /Solo se ha planificado a ANA; falta BEA: tiene una ausencia/.test(w))).toBe(true);
     const rows = await rowsOf([cncTask.id]);
     expect(new Set(rows.map((r) => r.personId))).toEqual(new Set([world.people.ana.id]));
   }, 120_000);
@@ -574,7 +574,7 @@ describe("elegir ejecutores de una OT planificada", () => {
 
     // Al regenerar, el solver coloca a Bea (responsable) fuera de su ausencia.
     const regenerated = await planWeek();
-    expect(regenerated.warnings.filter((w) => /OT /.test(w))).toEqual([]);
+    expect(regenerated.warnings.filter((w) => /OT/.test(w))).toEqual([]);
     const after = await rowsOf([cncTask.id]);
     expect(new Set(after.map((r) => r.personId))).toEqual(new Set([world.people.bea.id]));
     expect(after.some((r) => r.date.toISOString().startsWith(cncDay))).toBe(false);
@@ -595,7 +595,7 @@ describe("elegir ejecutores de una OT planificada", () => {
     await loginAs(world.users.admin.email);
     const attempt = await setWorkOrderExecutors({ workOrderId: cnc.id, personIds: [world.people.ana.id, world.people.bea.id] });
     if (beaBusy) {
-      expect(unwrap(attempt)).toEqual({ pending: true, conflict: expect.stringMatching(/BEA ya tiene otra tarea planificada/) });
+      expect(unwrap(attempt)).toEqual({ pending: true, conflict: expect.stringMatching(/BEA ya tiene otra tarea a esa hora el \d{2}\/\d{2}\/\d{4}/) });
       expect(await prisma.planningAssignment.findMany({ orderBy: { id: "asc" } })).toEqual(all);
       expect((await loadWorkOrderExecutors([cnc.id])).pendingIds.has(cnc.id)).toBe(true);
     } else {
@@ -620,7 +620,7 @@ describe("elegir ejecutores de una OT planificada", () => {
     await loginAs(world.users.admin.email);
     const attempt = await setWorkOrderExecutors({ workOrderId: ens.id, personIds: [other] });
     if (otherBusy) {
-      expect(unwrap(attempt)).toEqual({ pending: true, conflict: expect.stringMatching(/ya tiene otra tarea planificada/) });
+      expect(unwrap(attempt)).toEqual({ pending: true, conflict: expect.stringMatching(/ya tiene otra tarea a esa hora el \d{2}\/\d{2}\/\d{4}/) });
       expect(await prisma.planningAssignment.findMany({ orderBy: { id: "asc" } })).toEqual(all);
     } else {
       unwrap(attempt);

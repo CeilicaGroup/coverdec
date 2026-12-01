@@ -60,7 +60,7 @@ export function chooseOwners<T extends OwnerTask>(args: ChooseOwnersArgs<T>): Ch
     if (pending.length === 0) continue;
     const { naveId, workOrderId, workOrder } = pending[0]!;
     const warn = (text: string) => {
-      if (key.startsWith("ot:")) warnings.push(`OT ${workOrder?.number ?? workOrderId}: ${text}`);
+      if (key.startsWith("ot:")) warnings.push(`${workOrder?.number ?? `OT ${workOrderId}`}: ${text}`);
     };
     const assign = (personId: string) => {
       for (const task of pending) ownerByTask.set(task.id, personId);
