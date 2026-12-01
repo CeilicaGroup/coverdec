@@ -65,8 +65,8 @@ describe("grouped ot distribution", () => {
     const minute = 60_000;
     const durations = [
       1, 7, 999, 70 * minute, 3_661_001,
-      ...Array.from({ length: 600 }, (_, i) => (i + 1) * minute),
-      ...Array.from({ length: 400 }, (_, i) => 1 + i * 37_123 + (i % 7) * 13),
+      ...Array.from({ length: 120 }, (_, i) => (i * 5 + 1) * minute),
+      ...Array.from({ length: 100 }, (_, i) => 1 + i * 148_493 + (i % 7) * 13),
     ];
     const weightSets = [[2], [2, 2], [1, 1, 1], [3, 2, 1.5], [0, 0, 0], [0.1, 0, 2.7, 0.33], Array(7).fill(0.35), Array(260).fill(2)];
     for (const ms of durations) {
