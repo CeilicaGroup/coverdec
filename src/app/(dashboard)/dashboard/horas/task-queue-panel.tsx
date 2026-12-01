@@ -59,6 +59,8 @@ export interface WorkerQueueTask {
   plannedRanges: string[];
   plannedDateRanges: { startedAt: string; endedAt: string }[];
   isSubstitute: boolean;
+  /** Planificada en una semana pasada y sin hacer. */
+  isOverdue: boolean;
   blockedReason: string | null;
   workOrderId: string | null;
   groupKey: string | null;
@@ -161,10 +163,10 @@ export function TaskQueuePanel({
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [showAllQueue, setShowAllQueue] = useState(false);
 
-  // Una fila por OT (y estado de bloqueo): 260 piezas iguales no deben tapar el resto de la cola.
+  // Una fila por OT (y estado de bloqueo o retraso): 260 piezas iguales no deben tapar el resto de la cola.
   const { displayQueue, sameInGroup } = useMemo(() => {
     const keyOf = (t: WorkerQueueTask) =>
-      t.workOrderId ? `${t.workOrderId}|${t.blockedReason ?? ""}` : t.id;
+      t.workOrderId ? `${t.workOrderId}|${t.isOverdue}|${t.blockedReason ?? ""}` : t.id;
     const counts = new Map<string, number>();
     for (const t of queue) counts.set(keyOf(t), (counts.get(keyOf(t)) ?? 0) + 1);
     const seen = new Set<string>();
@@ -260,6 +262,9 @@ export function TaskQueuePanel({
             {t.isSubstitute ? (
               <span className="font-medium text-sky-700 dark:text-sky-400">· Sustituto</span>
             ) : null}
+            {t.isOverdue ? (
+              <span className="font-medium text-red-700 dark:text-red-400">· Retrasada</span>
+            ) : null}
           </div>
           <div className="text-[11px] text-muted-foreground truncate">
             {t.isSubstitute
@@ -351,6 +356,9 @@ export function TaskQueuePanel({
                     number={activeTask.workOrderNumber}
                     status={activeTask.workOrderStatus ?? undefined}
                   />
+                  {activeTask.isOverdue ? (
+                    <span className="font-medium text-red-700 dark:text-red-400">· Retrasada</span>
+                  ) : null}
                   {activeElementsLabel ? <span>· {activeElementsLabel}</span> : null}
                   {isGroupedActiveTask ? (
                     <span>· {activeTask.groupPendingCount} pendientes en la OT</span>
@@ -596,6 +604,7 @@ export function TaskQueuePanel({
                       activeTask &&
                         t.workOrderId &&
                         activeTask.workOrderId === t.workOrderId &&
+                        activeTask.isOverdue === t.isOverdue &&
                         (activeTask.blockedReason ?? "") === (t.blockedReason ?? ""),
                     );
                   const isFree = !t.blockedReason;

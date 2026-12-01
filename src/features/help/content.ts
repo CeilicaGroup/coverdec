@@ -261,6 +261,7 @@ const SECTIONS: HelpSection[] = [
     paragraphs: [
       "Mis horas es tu pantalla principal de producción. Muestra la cola / tarea activa: proyecto, lámpara, elemento, medida (m²/uds), proceso, OT, franja planificada y estimado.",
       "Estados de cola: Activa (en curso), Libre (puedes iniciar), Bloqueada (precedencia o secado).",
+      "Primero salen las retrasadas: tareas tuyas de semanas pasadas sin terminar, marcadas Retrasada y con la fecha completa. Si se vuelven a planificar, manda la planificación nueva.",
     ],
     steps: [
       "Iniciar: arranca el timer (Fichando HH:MM:SS). Si ya tienes otro timer: primero para el contador activo. No se puede iniciar si tienes horas registradas hasta más tarde de la hora actual (el aviso indica hasta cuándo). Si te queda un timer en marcha sin tareas pendientes, aparece un aviso con el botón Parar.",

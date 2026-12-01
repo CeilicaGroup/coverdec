@@ -29,7 +29,7 @@ Abre **Operativa → Ayuda** para la guía completa. Este archivo es un resumen 
 ## Operario
 
 - **Fichaje diario**: jornada y descansos.
-- **Mis horas**: cola (Activa / Libre / Bloqueada), **Iniciar** / **Parar**, **Completar 1** / **Completar varias**, **Registro manual**, imprevistas. Bloqueos por precedencia o secado. **Completar varias** no tiene tope fijo (manda lo pendiente en la OT). En una OT con dos operarios basta con que uno (**responsable** o **apoyo**) dé la tarea por terminada: desaparece para ambos y se conservan las horas de los dos (si el otro tenía el timer en marcha, lo para y se guardan); en los procesos con «Firman todos» (preparación de chapas) firman todos los operarios de la OT: cada uno registra su cantidad y horas, la tarea se cierra al firmar todos.
+- **Mis horas**: cola (Activa / Libre / Bloqueada), **Iniciar** / **Parar**, **Completar 1** / **Completar varias**, **Registro manual**, imprevistas. Primero salen las **retrasadas** (semanas pasadas sin terminar, con la fecha completa); si se replanifican, manda la planificación nueva. Bloqueos por precedencia o secado. **Completar varias** no tiene tope fijo (manda lo pendiente en la OT). En una OT con dos operarios basta con que uno (**responsable** o **apoyo**) dé la tarea por terminada: desaparece para ambos y se conservan las horas de los dos (si el otro tenía el timer en marcha, lo para y se guardan); en los procesos con «Firman todos» (preparación de chapas) firman todos los operarios de la OT: cada uno registra su cantidad y horas, la tarea se cierra al firmar todos.
 
 ## Catálogo y personal
 

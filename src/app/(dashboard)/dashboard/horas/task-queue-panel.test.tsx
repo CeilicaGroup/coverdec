@@ -34,6 +34,7 @@ function task(id: string, projectId: string, lampName: string): WorkerQueueTask 
     plannedRanges: [],
     plannedDateRanges: [],
     isSubstitute: false,
+    isOverdue: false,
     blockedReason: null,
     workOrderId: null,
     groupKey: null,
@@ -88,6 +89,32 @@ async function clickQueueTask(lampName: string) {
 async function submitManualForm() {
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Registrar" })));
 }
+
+describe("TaskQueuePanel: tareas retrasadas", () => {
+  afterEach(cleanup);
+
+  it("se identifican como retrasadas, con su fecha, y no se mezclan con las de esta semana de la misma OT", () => {
+    const ot = { workOrderId: "ot-1", groupPendingCount: 3 };
+    const late = { ...ot, isOverdue: true, plannedRanges: ["lun 23/11/2026 08:00–10:00"] };
+    render(
+      panel([
+        { ...task("a", "p", "Panel A"), ...late },
+        { ...task("b", "p", "Panel B"), ...late },
+        { ...task("c", "p", "Panel C"), ...ot, plannedRanges: ["mar 08:00–10:00"] },
+      ]),
+    );
+    const rows = [...document.querySelectorAll("li")].map((li) => li.textContent ?? "");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("Panel A");
+    expect(rows[0]).toContain("2 tareas iguales en la OT");
+    expect(rows[0]).toContain("Retrasada");
+    expect(rows[0]).toContain("lun 23/11/2026 08:00–10:00");
+    expect(rows[1]).toContain("Panel C");
+    expect(rows[1]).not.toContain("Retrasada");
+    // También en la tarjeta de la tarea activa, que es la primera retrasada.
+    expect(screen.getAllByText("· Retrasada")).toHaveLength(2);
+  });
+});
 
 describe("TaskQueuePanel: registro manual con la cola cambiando", () => {
   beforeEach(() => vi.clearAllMocks());

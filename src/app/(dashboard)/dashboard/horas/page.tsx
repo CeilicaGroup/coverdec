@@ -1,9 +1,8 @@
-import { PlanningStatus, Role, TaskSystemKind } from "@/generated/prisma";
+import { Role, TaskSystemKind } from "@/generated/prisma";
 import { naveScopeFromContext } from "@/lib/nave-filter";
 import { requireDashboardContext } from "@/lib/context";
 import { prisma } from "@/lib/db";
 import { getPlanningViewModeForContext } from "@/features/planning/planning-view-mode-server";
-import { productiveTaskSystemKindWhere } from "@/features/planning/productive-task-filter";
 import { getMondayOf } from "@/lib/week";
 import { PageHeader } from "../../_components/page-header";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -11,21 +10,12 @@ import { EntriesList } from "./entries-list";
 import { getProcessBadgeStylesByCode } from "@/features/planning/queries";
 import { TaskQueuePanel } from "./task-queue-panel";
 import { AdHocTasksPanel } from "./ad-hoc-tasks-panel";
-import { rangeLabel } from "@/features/planning/engine/slot-format";
 import { slotEndToHour, slotToHour } from "@/features/planning/engine/slot-format";
 import { planningRangeToDatetimeLocal } from "@/lib/datetime-local";
 import { workOrderGroupKey } from "@/features/work-orders/group-key";
+import { loadWorkerQueue, plannedSlotLabel } from "@/features/time-tracking/worker-queue";
 import { loadDoneHoursByTaskIds, resolveTaskDoneHours } from "@/features/time-tracking/task-hours-derived";
 import type { ManualBreakScheduleSnapshot } from "./task-queue-panel";
-
-function weekdayLabel(date: Date): string {
-  return new Intl.DateTimeFormat("es-ES", {
-    weekday: "short",
-    timeZone: "UTC",
-  })
-    .format(date)
-    .replace(".", "");
-}
 
 function formatTaskMeasure(input: {
   lamp: { surfaceM2: number | null; units: number };
@@ -60,16 +50,12 @@ export default async function HorasPage() {
         : undefined;
 
   const viewMode = await getPlanningViewModeForContext(ctx);
-  const planningStatusWhere: { status?: PlanningStatus } =
-    viewMode === "include_draft"
-      ? {}
-      : { status: PlanningStatus.PUBLISHED };
   const scheduleOverrideStart = new Date(monday);
   scheduleOverrideStart.setUTCDate(scheduleOverrideStart.getUTCDate() - 30);
   const scheduleOverrideEnd = new Date(monday);
   scheduleOverrideEnd.setUTCDate(scheduleOverrideEnd.getUTCDate() + 120);
 
-  const [openTimer, entries, processStyles, weekPlanning, adHocParticipantTasks, personSchedule] = await Promise.all([
+  const [openTimer, entries, processStyles, queueItems, adHocParticipantTasks, personSchedule] = await Promise.all([
     prisma.timeEntry.findFirst({
       where: { userId: ctx.userId, endedAt: null },
       include: { project: true, lamp: true, task: true },
@@ -80,24 +66,11 @@ export default async function HorasPage() {
       orderBy: { startedAt: "desc" },
     }),
     getProcessBadgeStylesByCode(),
-    prisma.planning.findMany({
-      where: {
-        ...planningStatusWhere,
-        weekStart: { gte: monday },
-        ...(naveScope !== null ? { naveId: { in: naveScope } } : {}),
-      },
-      select: {
-        assignments: {
-          where: { personId: ctx.personId ?? "__none__" },
-          select: {
-            taskId: true,
-            date: true,
-            startSlot: true,
-            endSlot: true,
-          },
-          orderBy: [{ date: "asc" }, { startSlot: "asc" }],
-        },
-      },
+    loadWorkerQueue(prisma, {
+      personId: ctx.personId ?? null,
+      monday,
+      viewMode,
+      naveScope,
     }),
     ctx.personId
       ? prisma.task.findMany({
@@ -180,103 +153,8 @@ export default async function HorasPage() {
     [...processStyles.entries()].map(([code, s]) => [code, s.label]),
   );
 
-  const taskRanges = new Map<string, string[]>();
-  const taskDateRanges = new Map<string, { startedAt: string; endedAt: string }[]>();
-  const taskSortKey = new Map<string, number>();
-  let orderCursor = 0;
-  for (const planning of weekPlanning) {
-    for (const assignment of planning.assignments) {
-      const label = `${weekdayLabel(assignment.date)} ${rangeLabel(
-        assignment.startSlot,
-        assignment.endSlot,
-      )}`;
-      const existing = taskRanges.get(assignment.taskId) ?? [];
-      existing.push(label);
-      taskRanges.set(assignment.taskId, existing);
-      const dateRanges = taskDateRanges.get(assignment.taskId) ?? [];
-      dateRanges.push({
-        ...planningRangeToDatetimeLocal(
-          assignment.date,
-          slotToHour(assignment.startSlot),
-          slotEndToHour(assignment.endSlot),
-        ),
-      });
-      taskDateRanges.set(assignment.taskId, dateRanges);
-      if (!taskSortKey.has(assignment.taskId)) {
-        taskSortKey.set(assignment.taskId, orderCursor++);
-      }
-    }
-  }
-
-  const assignedTaskIds = [...taskRanges.keys()];
   const now = new Date();
-  const taskSelect = {
-    id: true,
-    projectId: true,
-    process: true,
-    lampId: true,
-    order: true,
-    systemKind: true,
-    workOrderId: true,
-    estimatedHours: true,
-    signoffAll: true,
-    project: { select: { id: true, name: true } },
-    lamp: {
-      select: {
-        id: true,
-        name: true,
-        surfaceM2: true,
-        units: true,
-        elementType: { select: { id: true } },
-      },
-    },
-    lampElement: {
-      select: {
-        label: true,
-        surfaceM2: true,
-        units: true,
-        elementType: { select: { id: true } },
-      },
-    },
-    workOrder: { select: { number: true, status: true } },
-  } as const;
-
-  const [assignedTasks, substituteTasks] = await Promise.all([
-    assignedTaskIds.length === 0
-      ? Promise.resolve([])
-      : prisma.task.findMany({
-          where: {
-            id: { in: assignedTaskIds },
-            isCompleted: false,
-            ...productiveTaskSystemKindWhere(),
-            participants: { none: {} },
-            // Chapas: lo que ya firmé deja mi cola aunque el otro operario aún no lo haya firmado.
-            ...(ctx.personId ? { signoffs: { none: { personId: ctx.personId } } } : {}),
-            project: { isActive: true },
-            ...(taskNaveFilter ?? {}),
-          },
-          select: taskSelect,
-        }),
-    ctx.personId
-      ? prisma.task.findMany({
-          where: {
-            id: { notIn: assignedTaskIds },
-            isCompleted: false,
-            ...productiveTaskSystemKindWhere(),
-            participants: { some: { personId: ctx.personId } },
-            signoffs: { none: { personId: ctx.personId } },
-            project: { isActive: true },
-            ...(taskNaveFilter ?? {}),
-          },
-          select: taskSelect,
-        })
-      : Promise.resolve([]),
-  ]);
-  const substituteTaskIds = new Set(substituteTasks.map((t) => t.id));
-  for (const task of substituteTasks) {
-    taskSortKey.set(task.id, orderCursor++);
-  }
-  const queueTasks = [...assignedTasks, ...substituteTasks];
+  const queueTasks = queueItems.map((item) => item.task);
 
   const workOrderIds = [
     ...new Set(queueTasks.map((t) => t.workOrderId).filter((id): id is string => Boolean(id))),
@@ -441,46 +319,52 @@ export default async function HorasPage() {
     return null;
   }
 
-  const workerQueue = queueTasks
-    .map((t) => ({
-      isSubstitute: substituteTaskIds.has(t.id),
-      workOrderId: t.workOrderId,
-      groupKey: workOrderGroupKey(t),
-      id: t.id,
-      projectId: t.projectId,
-      projectName: t.project.name,
-      lampId: t.lampId,
-      lampName: t.lamp.name,
-      elementLabel: t.lampElement?.label?.trim() || t.lamp.name,
-      measureLabel: formatTaskMeasure({ lamp: t.lamp, lampElement: t.lampElement }),
-      process: t.process,
-      order: t.order,
-      estimatedHours: t.estimatedHours,
-      workOrderEstimatedHours: t.workOrderId
-        ? (workOrderEstimatedHours.get(t.workOrderId) ?? null)
-        : null,
-      workOrderDoneHours: t.workOrderId
-        ? (workOrderDoneHours.get(t.workOrderId) ?? null)
-        : null,
-      workOrderPendingHours: t.workOrderId
-        ? (workOrderPendingHours.get(t.workOrderId) ?? null)
-        : null,
-      workOrderElementsDone: t.workOrderId
-        ? (workOrderElementProgress.get(t.workOrderId)?.done ?? null)
-        : null,
-      workOrderElementsTotal: t.workOrderId
-        ? (workOrderElementProgress.get(t.workOrderId)?.total ?? null)
-        : null,
-      plannedRanges: taskRanges.get(t.id) ?? [],
-      plannedDateRanges: taskDateRanges.get(t.id) ?? [],
-      blockedReason: blockedReasonForTask(t),
-      workOrderNumber: t.workOrder?.number ?? null,
-      workOrderStatus: t.workOrder?.status ?? null,
-      groupPendingCount: t.workOrderId
-        ? groupedPendingCount.get(t.workOrderId) ?? 1
-        : 1,
-    }))
-    .sort((a, b) => (taskSortKey.get(a.id) ?? 0) - (taskSortKey.get(b.id) ?? 0));
+  const workerQueue = queueItems.map(({ task: t, slots, isSubstitute, isOverdue }) => ({
+    isSubstitute,
+    isOverdue,
+    workOrderId: t.workOrderId,
+    groupKey: workOrderGroupKey(t),
+    id: t.id,
+    projectId: t.projectId,
+    projectName: t.project.name,
+    lampId: t.lampId,
+    lampName: t.lamp.name,
+    elementLabel: t.lampElement?.label?.trim() || t.lamp.name,
+    measureLabel: formatTaskMeasure({ lamp: t.lamp, lampElement: t.lampElement }),
+    process: t.process,
+    order: t.order,
+    estimatedHours: t.estimatedHours,
+    workOrderEstimatedHours: t.workOrderId
+      ? (workOrderEstimatedHours.get(t.workOrderId) ?? null)
+      : null,
+    workOrderDoneHours: t.workOrderId
+      ? (workOrderDoneHours.get(t.workOrderId) ?? null)
+      : null,
+    workOrderPendingHours: t.workOrderId
+      ? (workOrderPendingHours.get(t.workOrderId) ?? null)
+      : null,
+    workOrderElementsDone: t.workOrderId
+      ? (workOrderElementProgress.get(t.workOrderId)?.done ?? null)
+      : null,
+    workOrderElementsTotal: t.workOrderId
+      ? (workOrderElementProgress.get(t.workOrderId)?.total ?? null)
+      : null,
+    // Retrasadas: con fecha completa, que el día suelto no dice de qué semana es.
+    plannedRanges: slots.map((slot) => plannedSlotLabel(slot, isOverdue)),
+    plannedDateRanges: slots.map((slot) =>
+      planningRangeToDatetimeLocal(
+        slot.date,
+        slotToHour(slot.startSlot),
+        slotEndToHour(slot.endSlot),
+      ),
+    ),
+    blockedReason: blockedReasonForTask(t),
+    workOrderNumber: t.workOrder?.number ?? null,
+    workOrderStatus: t.workOrder?.status ?? null,
+    groupPendingCount: t.workOrderId
+      ? groupedPendingCount.get(t.workOrderId) ?? 1
+      : 1,
+  }));
 
   const projects = Array.from(
     workerQueue.reduce(
@@ -551,13 +435,7 @@ export default async function HorasPage() {
     notes: task.notes,
     estimatedHours: task.estimatedHours,
     isPlanned: task.assignments.length > 0,
-    plannedRanges: task.assignments.map(
-      (assignment) =>
-        `${weekdayLabel(assignment.date)} ${rangeLabel(
-          assignment.startSlot,
-          assignment.endSlot,
-        )}`,
-    ),
+    plannedRanges: task.assignments.map((assignment) => plannedSlotLabel(assignment)),
   }));
 
   const totalWeek = entries.reduce((acc, e) => acc + (e.hours ?? 0), 0);
