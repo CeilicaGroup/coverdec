@@ -2,6 +2,8 @@ import type { Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/db";
 import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import { madridDateIso, madridDayBounds } from "@/features/attendance/madrid-time";
+import { getMondayOf } from "@/lib/week";
+import { planningStatusFilter, type PlanningViewMode } from "@/features/planning/planning-visibility";
 import { loadDoneHoursByTaskIds } from "@/features/time-tracking/task-hours-derived";
 
 export interface CoverageRow {
@@ -74,4 +76,40 @@ export async function loadCoveredHoursByTask(args: {
     select: { taskId: true, date: true, startSlot: true, endSlot: true, hours: true },
   });
   return coverageOfRows([...rows, ...(args.extraRows ?? [])], now);
+}
+
+/** Horas por tarea que cubre el planning de hoy en adelante. */
+export interface PlanningCoverage {
+  /** En semanas anteriores a la que se ve. */
+  prior: Map<string, number>;
+  /** En la semana que se ve. */
+  week: Map<string, number>;
+  /** En cualquier semana. */
+  total: Map<string, number>;
+}
+
+/**
+ * Cobertura para las pantallas: todas las semanas con el mismo criterio («+ borrador» y rol).
+ * `weekRows` son las franjas visibles de la semana que se ve.
+ */
+export async function loadPlanningCoverage(args: {
+  naveScope: string[] | null;
+  weekStart: Date;
+  viewMode: PlanningViewMode;
+  weekRows: CoverageRow[];
+}): Promise<PlanningCoverage> {
+  const planning = {
+    ...(args.naveScope ? { naveId: { in: args.naveScope } } : {}),
+    ...planningStatusFilter(args.viewMode),
+  };
+  const monday = getMondayOf(args.weekStart);
+  const [prior, week, total] = await Promise.all([
+    loadCoveredHoursByTask({ where: { planning: { ...planning, weekStart: { lt: monday } } } }),
+    coverageOfRows(args.weekRows),
+    loadCoveredHoursByTask({
+      where: { planning: { ...planning, weekStart: { not: monday } } },
+      extraRows: args.weekRows,
+    }),
+  ]);
+  return { prior, week, total };
 }

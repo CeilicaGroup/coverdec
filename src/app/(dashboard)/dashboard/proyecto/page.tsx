@@ -53,7 +53,7 @@ import {
   getPriorPlanningAssignmentsForScope,
   mergePlannedEndByProject,
 } from "@/features/planning/prior-week-planning";
-import { loadCoveredHoursByTask } from "@/features/planning/planning-coverage";
+import { loadPlanningCoverage } from "@/features/planning/planning-coverage";
 import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import { getPlanningWeekMeta } from "@/features/planning/queries";
 import { PlanningEmptyNotice } from "../../_components/planning-empty-notice";
@@ -106,20 +106,17 @@ export default async function ProyectoPage({
       userId: actualRecordsUserIdForContext(ctx),
     }),
     getPriorPlanningAssignmentsForScope(naveScope, weekStart, {
-      includeDraftPriorWeeks: true,
+      includeDraftPriorWeeks: viewMode === "include_draft",
     }),
   ]);
   const assignments = toPlanningAssignmentSlices(planning?.assignments ?? []);
   const priorPlannedHoursByTask = buildPriorPlannedHoursByTaskId(priorAssignments);
 
-  const coveredHoursByTask = await loadCoveredHoursByTask({
-    where: {
-      planning: {
-        weekStart: { not: getMondayOf(weekStart) },
-        ...(naveScope ? { naveId: { in: naveScope } } : {}),
-      },
-    },
-    extraRows: planning?.assignments,
+  const { total: coveredHoursByTask } = await loadPlanningCoverage({
+    naveScope,
+    weekStart,
+    viewMode,
+    weekRows: planning?.assignments ?? [],
   });
   const today = todayPlanningDate();
 

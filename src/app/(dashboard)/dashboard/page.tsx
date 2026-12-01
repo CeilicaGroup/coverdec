@@ -72,7 +72,7 @@ import {
   buildPlannedEndByProjectId,
   getPriorPlanningAssignmentsForScope,
 } from "@/features/planning/prior-week-planning";
-import { coverageOfRows, loadCoveredHoursByTask } from "@/features/planning/planning-coverage";
+import { loadPlanningCoverage } from "@/features/planning/planning-coverage";
 import { WeekProgressBar } from "@/components/week-progress-bar";
 import { getPlanningViewModeForContext } from "@/features/planning/planning-view-mode-server";
 import {
@@ -117,7 +117,7 @@ export default async function ResumenPage({
     getPlanningDeadlineSettings(ctx.naveId),
     getProcessBadgeStylesByCode(),
     getPriorPlanningAssignmentsForScope(naveScope, weekStart, {
-      includeDraftPriorWeeks: true,
+      includeDraftPriorWeeks: viewMode === "include_draft",
     }),
     listCatalogTimeDeviations(),
   ]);
@@ -158,17 +158,12 @@ export default async function ResumenPage({
     priorAssignments,
   );
 
-  const naveWhere = naveScope ? { naveId: { in: naveScope } } : {};
-  const monday = getMondayOf(weekStart);
-  const [coveredPrior, coveredWeek, coveredTotal] = await Promise.all([
-    loadCoveredHoursByTask({ where: { planning: { ...naveWhere, weekStart: { lt: monday } } } }),
-    coverageOfRows(planning?.assignments ?? []),
-    loadCoveredHoursByTask({
-      where: { planning: { ...naveWhere, weekStart: { not: monday } } },
-      extraRows: planning?.assignments,
-    }),
-  ]);
-  const coverage = { prior: coveredPrior, week: coveredWeek, total: coveredTotal };
+  const coverage = await loadPlanningCoverage({
+    naveScope,
+    weekStart,
+    viewMode,
+    weekRows: planning?.assignments ?? [],
+  });
 
   const summary = summarizePlanning(planning);
   const usedByDay = mergeHoursByDay(summary.byDay, crossNaveHours.byDay);
@@ -185,7 +180,7 @@ export default async function ResumenPage({
   const unassignedProjects = summarizeUnassignedProjects(projects, planning, { coverage });
 
   const unassignedHours = unassignedProjects.reduce(
-    (acc, p) => acc + p.remainingWorkHours,
+    (acc, p) => acc + p.pendingHours,
     0,
   );
   const occupation = capacity.totalCapacity > 0

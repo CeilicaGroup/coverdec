@@ -62,7 +62,7 @@ Tests de referencia: [`src/features/planning/engine/__tests__/scheduler.test.ts`
 
 ## Planning: compromiso de horas
 
-Lo pendiente de planificar de una tarea no se guarda, se calcula: **estimado − fichado − cubierto**. La regla de «cubierto» es una sola ([`planning-coverage.ts`](src/features/planning/planning-coverage.ts)) y la usan el motor, las validaciones de OT y de transporte, el recuento del horizonte, las imprevistas y Resumen y Por proyecto (pendiente, riesgo y, en Resumen, avance planificado y fin estimado: lo vencido sin hacer no cuenta):
+Lo pendiente de planificar de una tarea no se guarda, se calcula: **estimado − fichado − cubierto**. La regla de «cubierto» es una sola ([`planning-coverage.ts`](src/features/planning/planning-coverage.ts)) y la usan el motor, las validaciones de OT y de transporte, el recuento del horizonte, las imprevistas y Resumen y Por proyecto (pendiente, riesgo y, en Resumen, avance planificado y fin estimado: lo vencido sin hacer no cuenta; las pantallas aplican a todas las semanas el mismo criterio de borradores, «+ borrador» y rol):
 
 - Solo cubre lo planificado **de hoy en adelante**. Lo vencido y no hecho vuelve a estar pendiente; únicamente lo descuentan los fichajes o completar la tarea.
 - Lo de hoy cubre lo que falta por fichar hoy (plan de hoy − fichado hoy).

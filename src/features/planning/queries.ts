@@ -27,6 +27,7 @@ import {
   computeWeekProgress,
   computeWeekTaskMetrics,
 } from "@/features/planning/week-progress";
+import type { PlanningCoverage } from "@/features/planning/planning-coverage";
 import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import { isTaskClosedForPlanning } from "@/features/planning/task-planning-status";
 import { taskLampElementVisualSelect, lampElementTypeVisualSelect } from "@/features/planning/task-lamp-frame";
@@ -1178,16 +1179,6 @@ function remainingWorkHoursForProject(
       })
     )
     .reduce((acc, t) => acc + t.remainingWorkHours, 0);
-}
-
-/** Horas por tarea que cubre el planning de hoy en adelante (`planning-coverage.ts`). */
-export interface PlanningCoverage {
-  /** En semanas anteriores a la que se ve. */
-  prior: Map<string, number>;
-  /** En la semana que se ve. */
-  week: Map<string, number>;
-  /** En cualquier semana. */
-  total: Map<string, number>;
 }
 
 const NO_COVERAGE: PlanningCoverage = { prior: new Map(), week: new Map(), total: new Map() };
