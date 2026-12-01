@@ -433,19 +433,76 @@ describe("OT con dos operarios (responsable y apoyo)", () => {
     expect(await prisma.taskSignoff.count()).toBe(0);
   });
 
-  it("tarea normal: el apoyo registra horas pero no puede darla por terminada; el responsable sí", async () => {
+  /** Cuántas tareas de la OT le siguen saliendo a esta persona. */
+  function pendingFor(otId: string, personId: string) {
+    return prisma.task.count({ where: { workOrderId: otId, isCompleted: false, signoffs: { none: { personId } } } });
+  }
+
+  async function hoursOf(otId: string, userId: string) {
+    const rows = await prisma.timeEntry.findMany({ where: { userId, task: { workOrderId: otId } } });
+    return Number(rows.reduce((sum, e) => sum + (e.hours ?? 0), 0).toFixed(2));
+  }
+
+  /** Inicia el timer de quien ha entrado y lo adelanta una hora, como si llevara ese rato en marcha. */
+  async function timerDesdeHaceUnaHora(ot: Awaited<ReturnType<typeof otConDosOperarios>>, taskId: string, userId: string) {
+    unwrap(await startTimer({ projectId: ot.projectId, lampId: ot.lampId, taskId, process: "ENSAMBLAJE" }));
+    const open = await prisma.timeEntry.findFirstOrThrow({ where: { userId, endedAt: null } });
+    await prisma.timeEntry.update({
+      where: { id: open.id },
+      data: { startedAt: new Date(Date.now() - 3_600_000) },
+    });
+    return open.id;
+  }
+
+  it("tarea normal: la puede cerrar el apoyo o el responsable, con «Completar», registro manual o varias a la vez", async () => {
     const ot = await otConDosOperarios(false);
 
+    // Apoyo, «Completar 1».
     await loginAs(world.users.bea.email);
     const first = await firstPendingFor(ot.otId, world.people.bea.id);
-    const msg = expectFail(await registrar(ot, first.id, 4, "08:00", "10:00"));
-    expect(msg).toContain("apoyo");
-    expect(await prisma.task.count({ where: { workOrderId: ot.otId, isCompleted: true } })).toBe(0);
-    expect(await prisma.timeEntry.count({ where: { userId: world.users.bea.id, taskId: first.id } })).toBe(0);
+    expect(unwrap(await completeTask({ taskId: first.id })).signedOnly).toBe(0);
+    expect(await pendingFor(ot.otId, world.people.ana.id)).toBe(3); // a Ana ya no le sale
+    expect(await pendingFor(ot.otId, world.people.bea.id)).toBe(3);
 
-    expectFail(await completeTask({ taskId: first.id }));
+    // Responsable, registro manual con «completar al guardar».
+    await loginAs(world.users.ana.email);
+    unwrap(
+      await createManualEntriesFromRanges({
+        projectId: ot.projectId,
+        lampId: ot.lampId,
+        taskId: (await firstPendingFor(ot.otId, world.people.ana.id)).id,
+        process: "ENSAMBLAJE",
+        markCompleted: true,
+        ranges: [{ startedAt: at("08:00"), endedAt: at("09:00") }],
+      }),
+    );
+    expect(await pendingFor(ot.otId, world.people.bea.id)).toBe(2); // ni a Bea la de Ana
 
-    // Sí puede registrar sus horas sin cerrar.
+    // Apoyo, registro manual de una y luego de las que quedan.
+    await loginAs(world.users.bea.email);
+    unwrap(
+      await createManualEntriesFromRanges({
+        projectId: ot.projectId,
+        lampId: ot.lampId,
+        taskId: (await firstPendingFor(ot.otId, world.people.bea.id)).id,
+        process: "ENSAMBLAJE",
+        markCompleted: true,
+        ranges: [{ startedAt: at("08:00"), endedAt: at("10:00") }],
+      }),
+    );
+    unwrap(await registrar(ot, (await firstPendingFor(ot.otId, world.people.bea.id)).id, 1, "10:00", "11:00"));
+
+    expect(await pendingFor(ot.otId, world.people.ana.id)).toBe(0);
+    expect(await prisma.taskSignoff.count()).toBe(0);
+    expect((await prisma.workOrder.findUniqueOrThrow({ where: { id: ot.otId } })).status).toBe(WorkOrderStatus.CLOSED);
+    expect(await hoursOf(ot.otId, world.users.ana.id)).toBe(1);
+    expect(await hoursOf(ot.otId, world.users.bea.id)).toBe(3);
+  });
+
+  it("tarea normal: el apoyo puede registrar horas sin cerrarla, y cerrar varias con el timer", async () => {
+    const ot = await otConDosOperarios(false);
+    await loginAs(world.users.bea.email);
+    const first = await firstPendingFor(ot.otId, world.people.bea.id);
     unwrap(
       await createManualEntriesFromRanges({
         projectId: ot.projectId,
@@ -456,22 +513,38 @@ describe("OT con dos operarios (responsable y apoyo)", () => {
         ranges: [{ startedAt: at("08:00"), endedAt: at("09:00") }],
       }),
     );
-    expect(await prisma.timeEntry.count({ where: { userId: world.users.bea.id, taskId: first.id } })).toBe(1);
-    // ...pero ni siquiera pidiendo cerrar.
-    expectFail(
-      await createManualEntriesFromRanges({
-        projectId: ot.projectId,
-        lampId: ot.lampId,
-        taskId: first.id,
-        process: "ENSAMBLAJE",
-        markCompleted: true,
-        ranges: [{ startedAt: at("09:00"), endedAt: at("10:00") }],
-      }),
+    expect(await pendingFor(ot.otId, world.people.bea.id)).toBe(4);
+
+    const timerId = await timerDesdeHaceUnaHora(ot, first.id, world.users.bea.id);
+    unwrap(
+      await recordAndCompleteGroupedOtTasks({ mode: "timer", taskId: first.id, timerEntryId: timerId, quantity: 4 }),
     );
+    expect(await pendingFor(ot.otId, world.people.ana.id)).toBe(0);
+    expect((await prisma.workOrder.findUniqueOrThrow({ where: { id: ot.otId } })).status).toBe(WorkOrderStatus.CLOSED);
+    expect(await hoursOf(ot.otId, world.users.bea.id)).toBeCloseTo(2, 0);
+  });
+
+  it("tarea normal: si el apoyo cierra con el timer del responsable en marcha, el responsable lo para y conserva sus horas", async () => {
+    const ot = await otConDosOperarios(false);
+    await loginAs(world.users.ana.email);
+    const first = await firstPendingFor(ot.otId, world.people.ana.id);
+    const timerId = await timerDesdeHaceUnaHora(ot, first.id, world.users.ana.id);
+
+    await loginAs(world.users.bea.email);
+    unwrap(await registrar(ot, first.id, 4, "08:00", "12:00"));
+    expect(await pendingFor(ot.otId, world.people.ana.id)).toBe(0);
+    // El timer de Ana sigue abierto: cerrar la tarea no lo toca.
+    expect((await prisma.timeEntry.findUniqueOrThrow({ where: { id: timerId } })).endedAt).toBeNull();
 
     await loginAs(world.users.ana.email);
-    unwrap(await registrar(ot, (await firstPendingFor(ot.otId, world.people.ana.id)).id, 4, "08:00", "12:00"));
-    expect(await prisma.task.count({ where: { workOrderId: ot.otId, isCompleted: true } })).toBe(4);
+    unwrap(await stopTimer({ entryId: timerId }));
+    const stopped = await prisma.timeEntry.findUniqueOrThrow({ where: { id: timerId } });
+    expect(stopped.taskId).toBe(first.id);
+    expect(stopped.endedAt).not.toBeNull();
+    expect(await hoursOf(ot.otId, world.users.ana.id)).toBeCloseTo(1, 0);
+    expect(await hoursOf(ot.otId, world.users.bea.id)).toBe(4);
+    // Parar el timer no reabre nada.
+    expect((await prisma.task.findUniqueOrThrow({ where: { id: first.id } })).isCompleted).toBe(true);
     expect((await prisma.workOrder.findUniqueOrThrow({ where: { id: ot.otId } })).status).toBe(WorkOrderStatus.CLOSED);
   });
 });

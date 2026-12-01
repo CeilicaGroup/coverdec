@@ -83,7 +83,6 @@ export function ManualEntryForm({
       workOrderId: string | null;
       groupKey: string | null;
       groupPendingCount: number;
-      canComplete: boolean;
       elementLabel: string;
       measureLabel: string;
     }[];
@@ -117,9 +116,6 @@ export function ManualEntryForm({
     project?.tasks.filter((t) => (lampId ? t.lampId === lampId : true)) ?? [];
   const selectedTask = availableTasks.find((t) => t.id === taskId) ?? null;
   const groupedPendingCount = selectedTask?.groupPendingCount ?? 1;
-  // El apoyo de una OT registra horas pero no da la tarea por terminada.
-  const canComplete = selectedTask?.canComplete ?? true;
-  const completing = markCompleted && canComplete;
   // Horas que aún no han ocurrido: se permiten, pero se avisa (y bloquean iniciar el timer hasta entonces).
   const futureRangeStart = ranges
     .map((r) => new Date(fromDatetimeLocalInputValue(r.startedAt)))
@@ -164,7 +160,7 @@ export function ManualEntryForm({
             taskId,
             process: selectedTask.process,
             notes: notes || undefined,
-            markCompleted: completing,
+            markCompleted,
             breakHandling,
             ranges: draft.normalizedRanges,
           });
@@ -180,7 +176,7 @@ export function ManualEntryForm({
             ? `Registros creados y ${Math.min(draft.quantity, groupedPendingCount)} tareas completadas`
             : `${
                 breakHandling === "took_break" ? "Registro creado con ajuste de descanso" : "Registro creado"
-              }${completing ? " y tarea completada" : ""}`,
+              }${markCompleted ? " y tarea completada" : ""}`,
         ),
       );
       setNotes("");
@@ -215,7 +211,7 @@ export function ManualEntryForm({
         }));
         const selectedQuantity = clampQuantity(groupedCompletionCount, groupedPendingCount);
         const shouldUseGroupedAction =
-          completing && groupedPendingCount > 1 && selectedQuantity > 1;
+          markCompleted && groupedPendingCount > 1 && selectedQuantity > 1;
         const overlap = summarizeBreakOverlap(
           normalizedRanges.map((range) => ({
             startedAt: new Date(range.startedAt),
@@ -382,12 +378,6 @@ export function ManualEntryForm({
         </div>
       </div>
 
-      {!canComplete ? (
-        <div className="rounded-md border px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
-          Eres el apoyo de esta OT: se guardan tus horas, pero la tarea la da por terminada el
-          responsable.
-        </div>
-      ) : (
       <div className="flex items-center justify-between rounded-md border px-3 py-2">
         <div>
           <div className="text-sm font-medium">Completar tarea al guardar</div>
@@ -404,9 +394,8 @@ export function ManualEntryForm({
           {markCompleted ? "Sí" : "No"}
         </Button>
       </div>
-      )}
 
-      {completing && groupedPendingCount > 1 ? (
+      {markCompleted && groupedPendingCount > 1 ? (
         <div className="space-y-2">
           <Label>Cantidad de tareas de la OT completadas</Label>
           <QuantityPicker

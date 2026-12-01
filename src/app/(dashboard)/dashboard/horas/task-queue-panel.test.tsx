@@ -38,7 +38,6 @@ function task(id: string, projectId: string, lampName: string): WorkerQueueTask 
     workOrderId: null,
     groupKey: null,
     groupPendingCount: 1,
-    canComplete: true,
     workOrderNumber: null,
     workOrderStatus: null,
   };
@@ -59,7 +58,6 @@ function panel(queue: WorkerQueueTask[]) {
         workOrderId: null,
         groupKey: null,
         groupPendingCount: 1,
-        canComplete: true,
         elementLabel: t.elementLabel,
         measureLabel: t.measureLabel,
       })),

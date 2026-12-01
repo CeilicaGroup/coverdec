@@ -365,18 +365,6 @@ export default async function HorasPage() {
     }
   }
 
-  // Apoyo de una OT: registra horas pero no da por terminada una tarea normal (ver task-signoff.ts).
-  const supportOtIds = new Set(
-    ctx.personId && workOrderIds.length > 0
-      ? (
-          await prisma.workOrderExecutor.findMany({
-            where: { personId: ctx.personId, workOrderId: { in: workOrderIds }, position: { gt: 0 } },
-            select: { workOrderId: true },
-          })
-        ).map((row) => row.workOrderId)
-      : [],
-  );
-
   const groupedPendingCount = new Map<string, number>();
   for (const task of queueTasks) {
     if (!task.workOrderId) continue;
@@ -491,7 +479,6 @@ export default async function HorasPage() {
       groupPendingCount: t.workOrderId
         ? groupedPendingCount.get(t.workOrderId) ?? 1
         : 1,
-      canComplete: !(t.workOrderId && supportOtIds.has(t.workOrderId) && !t.signoffAll),
     }))
     .sort((a, b) => (taskSortKey.get(a.id) ?? 0) - (taskSortKey.get(b.id) ?? 0));
 
@@ -509,7 +496,6 @@ export default async function HorasPage() {
             workOrderId: string | null;
             groupKey: string | null;
             groupPendingCount: number;
-            canComplete: boolean;
             elementLabel: string;
             measureLabel: string;
           }[],
@@ -522,7 +508,6 @@ export default async function HorasPage() {
           workOrderId: t.workOrderId ?? null,
           groupKey: t.groupKey ?? null,
           groupPendingCount: t.groupPendingCount ?? 1,
-          canComplete: t.canComplete,
           elementLabel: t.elementLabel,
           measureLabel: t.measureLabel,
         });
@@ -542,7 +527,6 @@ export default async function HorasPage() {
             workOrderId: string | null;
             groupKey: string | null;
             groupPendingCount: number;
-            canComplete: boolean;
             elementLabel: string;
             measureLabel: string;
           }[];

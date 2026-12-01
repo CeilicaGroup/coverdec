@@ -8,11 +8,11 @@ import { PlanningStatus, type Prisma } from "@/generated/prisma";
  *   si solo hay una persona, la cierra ella sola. Es independiente de requiredWorkers.
  *   Cada firma deja de mostrar la tarea en la cola de quien firma; la tarea se cierra de verdad
  *   cuando han firmado todos los operarios de la OT. Las horas de cada uno se suman a la tarea.
- * - Resto de tareas: solo el responsable (position 0) la da por terminada. El apoyo registra
- *   sus horas pero nunca marca el proceso como terminado.
+ * - Resto de tareas: basta con uno, responsable o apoyo. Al cerrarla deja de salirles a los dos;
+ *   las horas de cada uno se conservan.
  */
 
-export type CompletionDecision = "close" | "signoff" | "forbidden";
+export type CompletionDecision = "close" | "signoff";
 
 export function resolveCompletion(params: {
   /** La tarea la dan por terminada todos sus operarios (catálogo: «Firman todos»). */
@@ -30,11 +30,7 @@ export function resolveCompletion(params: {
   signedIds: string[];
 }): CompletionDecision {
   const { signoffAll, executorIds, plannedIds = [], personId, signedIds } = params;
-  if (!signoffAll) {
-    const position = personId ? executorIds.indexOf(personId) : -1;
-    if (position < 0) return "close"; // no es operario de la OT: comportamiento de siempre
-    return position === 0 ? "close" : "forbidden";
-  }
+  if (!signoffAll) return "close";
   // Firman todos los que la tienen asignada.
   const required = [...new Set([...executorIds, ...plannedIds])];
   if (!personId || !required.includes(personId) || required.length < 2) return "close";
@@ -55,7 +51,7 @@ export interface CompletableTask {
 
 /**
  * Da por terminadas `tasks` en nombre de `personId`: las cierra, o solo deja la firma de esta
- * persona si faltan otros operarios por firmar. Lanza si es el apoyo de una OT.
+ * persona si faltan otros operarios por firmar (tareas «firman todos»).
  */
 export async function completeTasksAsPerson(
   tx: Prisma.TransactionClient,
@@ -64,7 +60,8 @@ export async function completeTasksAsPerson(
 ): Promise<CompletionOutcome> {
   if (tasks.length === 0) return { signedOnly: 0 };
 
-  const workOrderIds = [...new Set(tasks.map((t) => t.workOrderId).filter((id): id is string => !!id))];
+  const syncTasks = tasks.filter((t) => t.signoffAll);
+  const workOrderIds = [...new Set(syncTasks.map((t) => t.workOrderId).filter((id): id is string => !!id))];
   const executorRows =
     workOrderIds.length === 0
       ? []
@@ -78,7 +75,7 @@ export async function completeTasksAsPerson(
     executorsByOt.set(row.workOrderId, [...(executorsByOt.get(row.workOrderId) ?? []), row.personId]);
   }
 
-  const syncTaskIds = tasks.filter((t) => t.signoffAll).map((t) => t.id);
+  const syncTaskIds = syncTasks.map((t) => t.id);
   const signedRows =
     syncTaskIds.length === 0
       ? []
@@ -118,11 +115,6 @@ export async function completeTasksAsPerson(
       personId,
       signedIds: signedByTask.get(task.id) ?? [],
     });
-    if (decision === "forbidden") {
-      throw new Error(
-        "Eres el apoyo de esta OT: registra tus horas, pero quien da la tarea por terminada es el responsable.",
-      );
-    }
     if (decision === "signoff") toSign.push(task.id);
     else toClose.push(task.id);
   }

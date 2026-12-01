@@ -564,7 +564,7 @@ model TaskParticipant {
 
 /// «Yo ya he registrado y dado por terminada esta tarea». Solo se usa en tareas con
 /// requiredWorkers > 1 (chapas): la tarea se cierra cuando firman todos los operarios de la OT,
-/// y cada uno deja de verla en su cola al firmar. En el resto, solo el responsable cierra.
+/// y cada uno deja de verla en su cola al firmar. En el resto, basta con que cierre uno.
 model TaskSignoff {
   taskId    String
   personId  String

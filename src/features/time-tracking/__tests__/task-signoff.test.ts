@@ -4,12 +4,9 @@ import { resolveCompletion } from "../task-signoff";
 const base = { executorIds: ["ana", "luis"], signedIds: [] as string[] };
 
 describe("resolveCompletion", () => {
-  it("tarea normal: el responsable la cierra", () => {
+  it("tarea normal: basta con uno, la cierra el responsable o el apoyo", () => {
     expect(resolveCompletion({ ...base, signoffAll: false, personId: "ana" })).toBe("close");
-  });
-
-  it("tarea normal: el apoyo nunca la da por terminada", () => {
-    expect(resolveCompletion({ ...base, signoffAll: false, personId: "luis" })).toBe("forbidden");
+    expect(resolveCompletion({ ...base, signoffAll: false, personId: "luis" })).toBe("close");
   });
 
   it("firman todos: la primera firma no cierra, la segunda sí (da igual quién empiece)", () => {
