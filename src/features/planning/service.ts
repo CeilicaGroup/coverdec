@@ -23,6 +23,7 @@ import {
 import { hasRegistrosFromWeek } from "@/features/planning/planning-registros";
 import { assertNaveSchedulableTasksHaveOpenWorkOrder } from "@/features/work-orders/require-for-planning";
 import { assertPlanningAssignmentsWorkOrderWorkers } from "@/features/work-orders/validate-planning-assignments";
+import { clearFutureDraftPlanningsAll } from "@/features/planning/planning-horizon";
 import { getMondayOf, isoWeek } from "@/lib/week";
 import { detectPlanningPublishNotifications } from "@/features/notifications/detectors";
 import { emitNotificationTx } from "@/features/notifications/service";
@@ -114,6 +115,7 @@ async function mergeSolverWithOverridesAndAdHoc(args: {
   }>;
   solverAssignments: EngineAssignment[];
   tasks: Array<{ id: string; requiredWorkers?: number }>;
+  ignoreFutureDrafts?: boolean;
 }): Promise<{
   mergedAssignments: EngineAssignment[];
   adHocTaskIds: Set<string>;
@@ -137,6 +139,7 @@ async function mergeSolverWithOverridesAndAdHoc(args: {
         firstSchedulableDayIndex: args.firstSchedulableDayIndex,
         occupied,
         alreadyPlannedTaskIds,
+        ignoreFutureDrafts: args.ignoreFutureDrafts,
       })
     : await buildAdHocPlanningAssignmentsForNave({
         naveId: args.naveId!,
@@ -320,10 +323,6 @@ export async function generatePlanning(
     );
   }
 
-  if (existing) {
-    await prisma.planningAssignment.deleteMany({ where: { planningId: existing.id } });
-  }
-
   const solveStarted = Date.now();
   let result;
   try {
@@ -398,7 +397,7 @@ export async function generatePlanning(
   const planning = await prisma.$transaction(
     async (tx) => {
       if (existing) {
-        // previous assignments were already removed before solving
+        await tx.planningAssignment.deleteMany({ where: { planningId: existing.id } });
       }
 
       const upserted = existing
@@ -484,6 +483,8 @@ export async function generateGlobalPlanning(args: {
   replaceDraft?: boolean;
   planFrom?: PlanFrom;
   planFromAt?: Date;
+  /** Horizonte multisemana: los borradores posteriores no cuentan y se borran al guardar esta semana. */
+  clearFutureDrafts?: boolean;
   naves: Array<{ id: string; codigo: string }>;
 }): Promise<GenerateGlobalPlanningResult> {
   const replaceDraft = args.replaceDraft ?? true;
@@ -544,7 +545,11 @@ export async function generateGlobalPlanning(args: {
     0,
   );
 
-  const schedulableAdHocCount = await countSchedulableAdHocTasksForNaves(naveIds, weekStart);
+  const schedulableAdHocCount = await countSchedulableAdHocTasksForNaves(
+    naveIds,
+    weekStart,
+    args.clearFutureDrafts,
+  );
 
   if (engineInput.tasks.length === 0 && schedulableAdHocCount === 0) {
     const priorHours = priorWeekAssignments.reduce((a, x) => a + x.hours, 0);
@@ -555,12 +560,6 @@ export async function generateGlobalPlanning(args: {
         naveIds,
       }),
     );
-  }
-
-  if (existingPlannings.length > 0) {
-    await prisma.planningAssignment.deleteMany({
-      where: { planningId: { in: existingPlannings.map((row) => row.id) } },
-    });
   }
 
   const solveStarted = Date.now();
@@ -609,6 +608,7 @@ export async function generateGlobalPlanning(args: {
       overrideAssignments,
       solverAssignments: result.assignments,
       tasks: engineInput.tasks,
+      ignoreFutureDrafts: args.clearFutureDrafts,
     });
 
   const workOrderIdByTaskId = buildWorkOrderIdByTaskId(
@@ -662,6 +662,13 @@ export async function generateGlobalPlanning(args: {
   const perNave: NavePlanningResult[] = [];
   await prisma.$transaction(
     async (tx) => {
+      if (args.clearFutureDrafts) {
+        await clearFutureDraftPlanningsAll(naveIds, weekStart, tx);
+      }
+      await tx.planningAssignment.deleteMany({
+        where: { planningId: { in: existingPlannings.map((row) => row.id) } },
+      });
+
       for (const nave of args.naves) {
         const existing = existingByNaveId.get(nave.id);
         const naveAssignments = assignmentsByNaveId.get(nave.id) ?? [];

@@ -1,4 +1,4 @@
-import { PlanningStatus } from "@/generated/prisma";
+import { PlanningStatus, type Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/db";
 import { getMondayOf } from "@/lib/week";
 import {
@@ -262,10 +262,11 @@ export async function hasPublishedFuturePlanningsAll(
 export async function clearFutureDraftPlanningsAll(
   naveIds: string[],
   fromWeekStart: Date,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<number> {
   if (naveIds.length === 0) return 0;
   const monday = getMondayOf(fromWeekStart);
-  const result = await prisma.planning.deleteMany({
+  const result = await db.planning.deleteMany({
     where: {
       naveId: { in: naveIds },
       weekStart: { gt: monday },

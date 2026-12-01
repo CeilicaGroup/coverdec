@@ -13,7 +13,6 @@ import {
   undoPlanningAllNaves,
 } from "@/features/planning/service";
 import {
-  clearFutureDraftPlanningsAll,
   hasPublishedFuturePlanningsAll,
   isMultiWeekMode,
 } from "@/features/planning/planning-horizon";
@@ -132,7 +131,6 @@ export async function startPlanningJobAction(input: {
             "Hay plannings publicados en semanas posteriores. Deshaz o regenera esas semanas primero.",
           );
         }
-        await clearFutureDraftPlanningsAll(naveIds, anchor);
       }
 
       const jobId = await startPlanningJob({

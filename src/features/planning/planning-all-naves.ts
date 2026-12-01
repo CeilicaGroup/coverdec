@@ -17,6 +17,7 @@ export async function generatePlanningAllNaves(args: {
   replaceDraft?: boolean;
   planFrom?: PlanFrom;
   planFromAt?: Date;
+  clearFutureDrafts?: boolean;
 }): Promise<GenerateGlobalPlanningResult> {
   const naves = await loadActiveNavesOrdered();
   const weekStart = getMondayOf(args.weekStart);
@@ -52,6 +53,7 @@ export async function generatePlanningAllNaves(args: {
     replaceDraft: args.replaceDraft,
     planFrom: args.planFrom,
     planFromAt: args.planFromAt,
+    clearFutureDrafts: args.clearFutureDrafts,
     naves: naves.map((nave) => ({ id: nave.id, codigo: nave.codigo })),
   });
 }

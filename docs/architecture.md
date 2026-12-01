@@ -62,7 +62,7 @@ Tests de referencia: [`src/features/planning/engine/__tests__/scheduler.test.ts`
 
 ## Planning: compromiso de horas
 
-Al **generar** (o regenerar) un planning en borrador, las horas de cada `PlanningAssignment` se **descuentan** de `Task.pendingHours` en la misma transacción. Si se vuelve a generar la misma semana, primero se **restauran** las horas de las asignaciones anteriores de ese planning y luego se aplican las nuevas.
+Al **generar** (o regenerar) un planning en borrador, las horas de cada `PlanningAssignment` se **descuentan** de `Task.pendingHours` en la misma transacción. Si se vuelve a generar la misma semana, primero se **restauran** las horas de las asignaciones anteriores de ese planning y luego se aplican las nuevas. El borrado de lo anterior (y, en horizontes de varias semanas, de los borradores posteriores) va en la misma transacción que escribe lo nuevo: si el solver o una validación falla, no cambia nada.
 
 ## Auth y roles
 

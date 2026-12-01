@@ -9,6 +9,7 @@ import {
   addWeeks,
   countPendingPlanningHoursAll,
   isHorizonEmptyWeekError,
+  isMultiWeekMode,
   maxWeeksForMode,
   PENDING_DONE_THRESHOLD_HOURS,
   relevantPendingHours,
@@ -178,6 +179,7 @@ export async function executePlanningJob(jobId: string): Promise<void> {
         result = await generatePlanningAllNaves({
           weekStart: new Date(weekIso),
           replaceDraft: true,
+          clearFutureDrafts: weekIndex === 0 && isMultiWeekMode(horizonMode),
           planFrom: weekIndex === 0 && job.planFromDate ? "DATE" : "WEEK_START",
           planFromAt:
             weekIndex === 0 && job.planFromDate

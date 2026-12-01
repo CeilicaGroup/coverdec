@@ -48,6 +48,8 @@ export interface ScheduleAdHocTasksArgs {
   occupied: OccupiedAssignmentSlice[];
   alreadyPlannedTaskIds: Set<string>;
   onlyTaskIds?: Set<string>;
+  /** Los borradores posteriores se van a borrar: no cuentan como colocados. */
+  ignoreFutureDrafts?: boolean;
   /** Sin él se asume la jornada estándar (8–14 y 15–17) todos los días. */
   availability?: AdHocAvailability;
 }
@@ -179,10 +181,12 @@ export function firstSchedulableDayIndexFromToday(weekStart: Date): number {
 export async function countSchedulableAdHocTasksForNaves(
   naveIds: string[],
   weekStart: Date,
+  ignoreFutureDrafts = false,
 ): Promise<number> {
   let count = 0;
   for (const naveId of new Set(naveIds)) {
-    count += (await loadPendingAdHocTasksForScheduling(naveId, weekStart)).length;
+    count += (await loadPendingAdHocTasksForScheduling(naveId, weekStart, ignoreFutureDrafts))
+      .length;
   }
   return count;
 }
@@ -205,7 +209,8 @@ export async function loadAdHocNaveIdByTaskId(
 
 /**
  * Imprevistas con horas por colocar en la semana `weekStart`:
- * - Si ya está colocada en una semana posterior, no se toca (se replanifica desde allí).
+ * - Si ya está colocada en una semana posterior, no se toca (se replanifica desde allí), salvo
+ *   que sea un borrador que se va a borrar (`ignoreFutureDrafts`).
  * - Lo colocado en semanas anteriores que aún no ha pasado (desde hoy) cuenta como cubierto;
  *   lo que ya pasó sin completarse vuelve a planificarse.
  * - Se planifica lo pendiente: estimado − fichado − cubierto.
@@ -213,6 +218,7 @@ export async function loadAdHocNaveIdByTaskId(
 export async function loadPendingAdHocTasksForScheduling(
   naveId: string,
   weekStart: Date,
+  ignoreFutureDrafts = false,
   now: Date = new Date(),
 ): Promise<PendingAdHocTaskForScheduling[]> {
   const monday = utcDayStart(weekStart);
@@ -225,7 +231,12 @@ export async function loadPendingAdHocTasksForScheduling(
       isCompleted: false,
       estimatedHours: { gt: 0 },
       participants: { some: {} },
-      assignments: { none: { date: { gte: nextWeekStart } } },
+      assignments: {
+        none: {
+          date: { gte: nextWeekStart },
+          ...(ignoreFutureDrafts ? { planning: { status: PlanningStatus.PUBLISHED } } : {}),
+        },
+      },
     },
     select: {
       id: true,
@@ -437,7 +448,11 @@ export async function loadAdHocAvailability(
 export async function buildAdHocPlanningAssignmentsForNave(
   args: ScheduleAdHocTasksArgs,
 ): Promise<AdHocScheduleResult> {
-  const pendingTasks = await loadPendingAdHocTasksForScheduling(args.naveId, args.weekStart);
+  const pendingTasks = await loadPendingAdHocTasksForScheduling(
+    args.naveId,
+    args.weekStart,
+    args.ignoreFutureDrafts,
+  );
   const availability = await loadAdHocAvailability(args.weekStart, pendingTasks);
   return scheduleAdHocTasksDetailed(pendingTasks, { ...args, availability });
 }
@@ -448,6 +463,7 @@ export async function buildAdHocPlanningAssignmentsForNaves(args: {
   firstSchedulableDayIndex: number;
   occupied: OccupiedAssignmentSlice[];
   alreadyPlannedTaskIds: Set<string>;
+  ignoreFutureDrafts?: boolean;
 }): Promise<AdHocScheduleResult> {
   const slices: OverrideAssignmentSlice[] = [];
   const unplaced: UnplacedAdHocHours[] = [];
@@ -461,6 +477,7 @@ export async function buildAdHocPlanningAssignmentsForNaves(args: {
       firstSchedulableDayIndex: args.firstSchedulableDayIndex,
       occupied,
       alreadyPlannedTaskIds,
+      ignoreFutureDrafts: args.ignoreFutureDrafts,
     });
     slices.push(...batch.slices);
     unplaced.push(...batch.unplaced);
