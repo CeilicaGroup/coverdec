@@ -4,6 +4,7 @@ import {
 } from "@/features/people/absence-model";
 import { personNaveId } from "@/features/people/person-naves";
 import { prisma } from "@/lib/db";
+import { MANUAL_ESTIMATION_PROCESS } from "@/lib/manual-lamp";
 import { ProjectApprovalStatus, TaskSystemKind } from "@/generated/prisma";
 import { isLampEligibleForPlanning } from "@/lib/project-approval";
 import { utcDayStart } from "@/lib/holidays";
@@ -18,12 +19,7 @@ import {
 } from "@/features/planning/plan-from";
 import {
   buildLastAssignmentEndByTaskId,
-  buildOwnerPersonIdByTaskId,
-  buildPriorPlannedHoursByTaskId,
   computeMinWeekQuarterByTaskId,
-  getPriorPlanningOwnerByTaskIdForNaves,
-  getPriorPlanningAssignmentsForNaves,
-  type PriorPlanningAssignment,
 } from "@/features/planning/prior-week-planning";
 import { isSameUtcDay, isoWeek, toUtcDay } from "@/lib/week";
 import {
@@ -34,13 +30,14 @@ import type {
   PersonScheduleDayInput,
   PersonScheduleOverrideInput,
 } from "./engine/slots/person-schedule";
-import type { SolverInput } from "./engine/solver-types";
+import type { DeferredPlanningTask, SolverInput } from "./engine/solver-types";
+import { clipBusySlots, freeHoursInWeek } from "./person-availability";
+import type { ReplanScope } from "./replan-scope";
+import { taskChainKey } from "./task-chain-key";
 import { computeWorkOrderPipelines } from "./work-order-pipeline";
 import type {
   EngineAbsence,
   EngineBookedHours,
-  EngineBusySlot,
-  EngineFixedAssignment,
   EngineHoliday,
   EnginePerson,
   EngineProcessDef,
@@ -50,68 +47,23 @@ import { resolveTimeEntryHours } from "@/features/time-tracking/entry-hours";
 import {
   computeTaskPlanningTotals,
   loadDoneHoursByTaskIds,
-  loadPrimaryWorkerByTaskIds,
+  loadDoneHoursByTaskPerson,
 } from "@/features/time-tracking/task-hours-derived";
 import {
   effectivePendingHours,
   isTaskClosedForPlanning,
 } from "./task-planning-status";
-import {
-  openWorkOrderFields,
-  propagateWorkOrderOwnerByTaskId,
-  assertConsistentWorkOrderOwners,
-  buildWorkOrderIdByTaskId,
-} from "@/features/work-orders/planning";
+import { openWorkOrderFields } from "@/features/work-orders/planning";
+import { chooseOwners } from "@/features/work-orders/choose-owners";
 
 export { effectivePendingHours } from "./task-planning-status";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-export interface PlanningAssignmentSlice {
-  taskId: string;
-  personId: string;
-  date: Date;
-  startSlot: number;
-  endSlot: number;
-  hours: number;
-  process: string;
-}
-
 /** Lun–sáb: el sábado solo tiene filas en semanas con sábado laborable. */
 const MAX_WEEK_DAYS = 6;
 
-export function assignmentDayIndex(weekStart: Date, date: Date): number {
-  const week = toUtcDay(weekStart);
-  const days = Array.from({ length: MAX_WEEK_DAYS }, (_, i) =>
-    new Date(week.getTime() + i * DAY_MS),
-  );
-  return days.findIndex((d) => isSameUtcDay(d, date));
-}
-
-export function partitionAssignmentsByPlanFrom(
-  assignments: PlanningAssignmentSlice[],
-  weekStart: Date,
-  firstSchedulableDayIndex: number,
-): { beforeAnchor: PlanningAssignmentSlice[]; fromAnchor: PlanningAssignmentSlice[] } {
-  const beforeAnchor: PlanningAssignmentSlice[] = [];
-  const fromAnchor: PlanningAssignmentSlice[] = [];
-  for (const a of assignments) {
-    const dayIdx = assignmentDayIndex(weekStart, a.date);
-    if (dayIdx < 0) continue;
-    if (dayIdx < firstSchedulableDayIndex) {
-      beforeAnchor.push(a);
-    } else {
-      fromAnchor.push(a);
-    }
-  }
-  return { beforeAnchor, fromAnchor };
-}
-
-function fixedAssignmentKey(a: PlanningAssignmentSlice): string {
-  return `${a.taskId}|${a.personId}|${a.date.toISOString()}|${a.startSlot}`;
-}
-
-/** Prioridad: registros de tiempo > planning previo > asignaciones fijas de la semana actual. */
+/** Responsable elegido a mano de cada OT abierta. */
 async function loadManualOwnerByWorkOrderId(
   tasks: { workOrderId: string | null; workOrder: { status: string } | null }[],
 ): Promise<Map<string, string>> {
@@ -128,92 +80,6 @@ async function loadManualOwnerByWorkOrderId(
     select: { workOrderId: true, personId: true },
   });
   return new Map(rows.map((r) => [r.workOrderId, r.personId]));
-}
-
-export function resolveOwnerPersonIdByTaskId(
-  taskIds: string[],
-  fromTimeEntries: Map<string, string>,
-  fromPriorPlanning: Map<string, string>,
-  fromCurrentWeek: Map<string, string>,
-): Map<string, string> {
-  const owner = new Map<string, string>();
-  for (const taskId of taskIds) {
-    const fromTime = fromTimeEntries.get(taskId);
-    if (fromTime) {
-      owner.set(taskId, fromTime);
-      continue;
-    }
-    const fromPrior = fromPriorPlanning.get(taskId);
-    if (fromPrior) {
-      owner.set(taskId, fromPrior);
-      continue;
-    }
-    const fromWeek = fromCurrentWeek.get(taskId);
-    if (fromWeek) owner.set(taskId, fromWeek);
-  }
-  return owner;
-}
-
-function buildOwnerFromCurrentWeekAssignments(
-  assignments: PlanningAssignmentSlice[],
-  weekStart: Date,
-  firstSchedulableDayIndex: number,
-): Map<string, string> {
-  const { beforeAnchor, fromAnchor } = partitionAssignmentsByPlanFrom(
-    assignments,
-    weekStart,
-    firstSchedulableDayIndex,
-  );
-  return buildOwnerPersonIdByTaskId([...beforeAnchor, ...fromAnchor]);
-}
-
-/** Fija asignaciones de tareas cerradas y de días anteriores al ancla al regenerar. */
-export function buildFixedAssignmentsForRegenerate(
-  assignments: PlanningAssignmentSlice[],
-  taskById: Map<
-    string,
-    {
-      pendingToPlanHours: number;
-      remainingWorkHours: number;
-      estimatedHours: number;
-      isCompleted: boolean;
-    }
-  >,
-  weekStart: Date,
-  firstSchedulableDayIndex: number,
-): EngineFixedAssignment[] {
-  const seen = new Set<string>();
-  const fixed: EngineFixedAssignment[] = [];
-
-  const push = (a: PlanningAssignmentSlice) => {
-    const key = fixedAssignmentKey(a);
-    if (seen.has(key)) return;
-    seen.add(key);
-    fixed.push({
-      taskId: a.taskId,
-      personId: a.personId,
-      date: a.date,
-      startSlot: a.startSlot,
-      endSlot: a.endSlot,
-      hours: a.hours,
-      process: a.process,
-    });
-  };
-
-  for (const a of assignments) {
-    const task = taskById.get(a.taskId);
-    if (!task) continue;
-    if (isTaskClosedForPlanning(task)) {
-      push(a);
-      continue;
-    }
-    const dayIdx = assignmentDayIndex(weekStart, a.date);
-    if (dayIdx >= 0 && dayIdx < firstSchedulableDayIndex) {
-      push(a);
-    }
-  }
-
-  return fixed;
 }
 
 function isTaskHalfDone(task: {
@@ -254,38 +120,6 @@ export function buildPreviousHoursFromAssignments(
   return previousHours;
 }
 
-function mergeBusyTimeSlots(
-  slots: EngineBusySlot[],
-): EngineBusySlot[] {
-  const byPersonDay = new Map<string, EngineBusySlot[]>();
-  for (const slot of slots) {
-    const key = `${slot.personId}|${slot.date.toISOString().slice(0, 10)}`;
-    const list = byPersonDay.get(key) ?? [];
-    list.push(slot);
-    byPersonDay.set(key, list);
-  }
-
-  const merged: EngineBusySlot[] = [];
-  for (const list of byPersonDay.values()) {
-    const sorted = [...list].sort((a, b) => a.startSlot - b.startSlot);
-    if (sorted.length === 0) continue;
-    let current = { ...sorted[0]! };
-    for (let i = 1; i < sorted.length; i++) {
-      const next = sorted[i]!;
-      if (next.startSlot <= current.endSlot + 1e-6) {
-        current.endSlot = Math.max(current.endSlot, next.endSlot);
-        current.hours = current.endSlot - current.startSlot;
-      } else {
-        merged.push(current);
-        current = { ...next };
-      }
-    }
-    merged.push(current);
-  }
-
-  return merged;
-}
-
 function allowedTaskPersonDayKeys(
   tasks: EngineTask[],
   people: EnginePerson[],
@@ -317,46 +151,15 @@ function allowedTaskPersonDayKeys(
   return allowed;
 }
 
-export function buildFixedAssignmentsFromPrevious(
-  assignments: {
-    taskId: string;
-    personId: string;
-    date: Date;
-    startSlot: number;
-    endSlot: number;
-    hours: number;
-    process: string;
-  }[],
-  taskById: Map<
-    string,
-    {
-      pendingToPlanHours: number;
-      remainingWorkHours: number;
-      estimatedHours: number;
-      isCompleted: boolean;
-    }
-  >,
-): EngineFixedAssignment[] {
-  const fixed: EngineFixedAssignment[] = [];
-  for (const a of assignments) {
-    const task = taskById.get(a.taskId);
-    if (!task || !isTaskClosedForPlanning(task)) continue;
-    fixed.push({
-      taskId: a.taskId,
-      personId: a.personId,
-      date: a.date,
-      startSlot: a.startSlot,
-      endSlot: a.endSlot,
-      hours: a.hours,
-      process: a.process,
-    });
-  }
-  return fixed;
-}
-
 export interface LoadedSolverInput extends SolverInput {
   workOrderNumberById: Map<string, string>;
   naveIdByTaskId: Map<string, string>;
+  /** Pendiente que no se coloca: espera a un responsable elegido a mano que no está disponible. */
+  blockedTasks: DeferredPlanningTask[];
+  /** Avisos sobre quién hace lo pendiente de cada OT. */
+  ownerWarnings: string[];
+  /** Tareas con procesos posteriores ya colocados antes de esta semana. */
+  overtakenTaskIds: string[];
 }
 
 export async function loadSolverInput(args: {
@@ -365,17 +168,7 @@ export async function loadSolverInput(args: {
   weekEnd: Date;
   planFrom?: PlanFrom;
   planFromAt?: Date;
-  previousAssignments?: {
-    taskId: string;
-    personId: string;
-    date: Date;
-    startSlot: number;
-    endSlot: number;
-    hours: number;
-    process: string;
-  }[];
-  /** Asignaciones de plannings con weekStart anterior a esta semana. */
-  priorWeekAssignments?: PriorPlanningAssignment[];
+  scope: ReplanScope;
 }): Promise<LoadedSolverInput> {
   const naveIds = [...new Set(args.naveIds)];
   if (naveIds.length === 0) {
@@ -386,7 +179,8 @@ export async function loadSolverInput(args: {
   // weekEnd es el viernes, o el sábado si esa semana hay sábado laborable.
   const horizonDays: HorizonDays =
     Math.round((toUtcDay(args.weekEnd).getTime() - weekStart.getTime()) / DAY_MS) + 1 === 6 ? 6 : 5;
-  const planFromAt = args.planFromAt ?? new Date();
+  const { now, today } = args.scope;
+  const planFromAt = args.planFromAt ?? now;
   const planFrom = args.planFrom ?? "WEEK_START";
   let { firstSchedulableDayIndex, firstSchedulableWeekQuarter } =
     computePlanFromBounds(weekStart, planFrom, planFromAt, horizonDays);
@@ -489,7 +283,6 @@ export async function loadSolverInput(args: {
           date: true,
           startSlot: true,
           endSlot: true,
-          hours: true,
         },
       }),
     prisma.planningPolicy.findMany({
@@ -522,72 +315,23 @@ export async function loadSolverInput(args: {
       overduePenaltyMultiplier: 2.5,
     };
 
-  const personIds = new Set(peopleRaw.map((p) => p.id));
-  const busySlotsRaw = crossNaveAssignments
-    .filter((a) => personIds.has(a.personId))
-    .map((a) => ({
-      personId: a.personId,
-      date: a.date,
-      startSlot: a.startSlot,
-      endSlot: a.endSlot,
-      hours: a.hours,
-    }));
-  const busySlots = mergeBusyTimeSlots(busySlotsRaw);
-
   const taskIds = tasksRaw.map((task) => task.id);
-  const [doneHoursByTask, primaryWorkerByTask, priorOwnerByTask] = await Promise.all([
-    loadDoneHoursByTaskIds(prisma, taskIds, planFromAt),
-    loadPrimaryWorkerByTaskIds(prisma, taskIds, planFromAt),
-    getPriorPlanningOwnerByTaskIdForNaves({
-      naveIds,
-      beforeWeekStart: weekStart,
-      includeDraftPriorWeeks: true,
-    }),
-  ]);
-  const currentWeekOwnerByTask = buildOwnerFromCurrentWeekAssignments(
-    args.previousAssignments ?? [],
-    weekStart,
-    firstSchedulableDayIndex,
-  );
-  const resolvedOwners = resolveOwnerPersonIdByTaskId(
-    taskIds,
-    primaryWorkerByTask,
-    priorOwnerByTask,
-    currentWeekOwnerByTask,
-  );
-  // El responsable elegido a mano en la OT manda sobre fichajes y plannings anteriores.
-  const manualOwnerByWorkOrder = await loadManualOwnerByWorkOrderId(tasksRaw);
-  for (const task of tasksRaw) {
-    const owner = task.workOrderId ? manualOwnerByWorkOrder.get(task.workOrderId) : undefined;
-    if (owner) resolvedOwners.set(task.id, owner);
-  }
-  assertConsistentWorkOrderOwners(tasksRaw, resolvedOwners);
-  const ownerPersonIdByTask = propagateWorkOrderOwnerByTaskId(
-    tasksRaw,
-    resolvedOwners,
-  );
-  const priorPlannedHoursByTask = buildPriorPlannedHoursByTaskId(
-    args.priorWeekAssignments ?? [],
-  );
+  const [doneHoursByTask, doneHoursByTaskPerson, manualOwnerByWorkOrder, personLabels] =
+    await Promise.all([
+      loadDoneHoursByTaskIds(prisma, taskIds, now),
+      loadDoneHoursByTaskPerson(prisma, taskIds, now),
+      loadManualOwnerByWorkOrderId(tasksRaw),
+      prisma.person.findMany({ select: { id: true, iniciales: true } }),
+    ]);
+  const coveredHoursByTask = args.scope.coveredHoursByTask;
   const planningTotalsByTaskId = new Map(
     tasksRaw.map((task) => [
       task.id,
       computeTaskPlanningTotals({
         estimatedHours: task.estimatedHours,
         doneHours: doneHoursByTask.get(task.id) ?? 0,
-        priorPlannedHours: priorPlannedHoursByTask.get(task.id) ?? 0,
+        priorPlannedHours: coveredHoursByTask.get(task.id) ?? 0,
       }),
-    ]),
-  );
-  const taskById = new Map(
-    tasksRaw.map((task) => [
-      task.id,
-      {
-        estimatedHours: task.estimatedHours,
-        isCompleted: task.isCompleted,
-        pendingToPlanHours: planningTotalsByTaskId.get(task.id)?.pendingToPlanHours ?? 0,
-        remainingWorkHours: planningTotalsByTaskId.get(task.id)?.remainingWorkHours ?? 0,
-      },
     ]),
   );
   const processCanFragment = new Map(processes.map((p) => [p.code, p.canFragment]));
@@ -638,7 +382,7 @@ export async function loadSolverInput(args: {
             planningTotalsByTaskId.get(t.id)?.remainingWorkHours ?? 0,
         },
         {
-        priorPlannedHours: priorPlannedHoursByTask.get(t.id) ?? 0,
+        priorPlannedHours: coveredHoursByTask.get(t.id) ?? 0,
         },
       ),
     }))
@@ -666,17 +410,17 @@ export async function loadSolverInput(args: {
       naveId: t.naveId,
       canFragment: processCanFragment.get(t.process) ?? true,
       requiredWorkers: t.requiredWorkers,
-      // Owner-pinning would collapse the candidate pool to 1 person, making
-      // a requiredWorkers>1 task infeasible — never pin those (see docs/plan).
-      ownerPersonId:
-        t.requiredWorkers > 1 ? null : ownerPersonIdByTask.get(t.id) ?? null,
       ...openWorkOrderFields(t),
       };
     });
 
   const engineTaskIds = new Set(engineTasksBase.map((t) => t.id));
+  const completedIds = new Set(tasksRaw.filter((t) => t.isCompleted).map((t) => t.id));
+  // Una tarea completada antes de su plan ya no hace esperar a las siguientes.
   const priorEnds = buildLastAssignmentEndByTaskId(
-    args.priorWeekAssignments ?? [],
+    [...args.scope.outside, ...args.scope.kept].filter(
+      (row) => !(completedIds.has(row.taskId) && row.date.getTime() > today.getTime()),
+    ),
   );
   const { minByTask: minWeekQuarterByTask, deferredPastHorizon } =
     computeMinWeekQuarterByTaskId({
@@ -707,20 +451,10 @@ export async function loadSolverInput(args: {
       firstSchedulableDayIndex,
       firstSchedulableWeekQuarter,
       minWeekQuarterByTask.values(),
+      args.scope.kept.length > 0 || weekStart.getTime() <= today.getTime()
+        ? firstSchedulableDayIndex
+        : 0,
     ));
-
-  const fixedAssignments = buildFixedAssignmentsForRegenerate(
-    args.previousAssignments ?? [],
-    taskById,
-    weekStart,
-    firstSchedulableDayIndex,
-  );
-
-  const { fromAnchor: assignmentsForStability } = partitionAssignmentsByPlanFrom(
-    args.previousAssignments ?? [],
-    weekStart,
-    firstSchedulableDayIndex,
-  );
 
   const bookedByKey = new Map<string, number>();
   for (const e of timeEntriesRaw) {
@@ -728,7 +462,7 @@ export async function loadSolverInput(args: {
     if (!personId) continue;
     const dayKey = toUtcDay(e.startedAt).toISOString().slice(0, 10);
     const key = `${personId}|${dayKey}`;
-    const hours = resolveTimeEntryHours(e, planFromAt);
+    const hours = resolveTimeEntryHours(e, now);
     bookedByKey.set(key, (bookedByKey.get(key) ?? 0) + hours);
   }
 
@@ -801,15 +535,6 @@ export async function loadSolverInput(args: {
     }];
   });
 
-  const engineTasks: EngineTask[] = engineTasksBase
-    .filter((t) => !deferredPastHorizon.has(t.id))
-    .map((t) => {
-      const minWeekQuarter = minWeekQuarterByTask.get(t.id);
-      const pendingHours = roundUpToPlanningQuarterHours(t.pendingHours);
-      const rounded = { ...t, pendingHours, rawPendingHours: t.pendingHours };
-      return minWeekQuarter !== undefined ? { ...rounded, minWeekQuarter } : rounded;
-    });
-
   const processDefs: EngineProcessDef[] = processes.map((p) => ({
     code: p.code,
     waitHours: p.waitHours,
@@ -855,8 +580,91 @@ export async function loadSolverInput(args: {
     }
   }
 
+  const weekSchedule = {
+    weekStart,
+    weeklyByPerson,
+    overridesByPerson,
+    absences: engineAbsences,
+    holidays: engineHolidays,
+    bookedHours,
+    firstSchedulableDayIndex,
+    firstSchedulableWeekQuarter,
+    horizonDays,
+  };
+  const personById = new Map(enginePeople.map((p) => [p.id, p]));
+  const busySlots = clipBusySlots(
+    [...crossNaveAssignments, ...args.scope.kept].filter((a) => personById.has(a.personId)),
+    weekSchedule,
+  );
+
+  const labelById = new Map(personLabels.map((p) => [p.id, p.iniciales]));
+  const { ownerByTask, blockedTaskIds, warnings: ownerWarnings } = chooseOwners({
+    tasks: tasksRaw,
+    pendingTaskIds: engineTaskIds,
+    manualOwnerByWorkOrder,
+    doneHoursByTaskPerson,
+    plannedRows: [...args.scope.outside, ...args.scope.kept, ...args.scope.replaced],
+    today,
+    isAvailable: (personId, naveId) =>
+      personById.get(personId)?.naveId === naveId &&
+      freeHoursInWeek({ ...weekSchedule, busySlots }, personId) > 0,
+    hasSpecialty: (personId, process) => {
+      const person = personById.get(personId);
+      return (
+        // Presupuestos por horas: los hace cualquiera de la nave, como en el solver.
+        process === MANUAL_ESTIMATION_PROCESS ||
+        (person != null && [...person.primary, ...person.fallback].includes(process))
+      );
+    },
+    labelOf: (personId) => labelById.get(personId) ?? personId,
+  });
+
+  // Lo bloqueado retiene también los procesos siguientes de su cadena.
+  const firstBlockedOrder = new Map<string, number>();
+  for (const t of engineTasksBase) {
+    if (!blockedTaskIds.has(t.id)) continue;
+    const chain = taskChainKey(t);
+    firstBlockedOrder.set(chain, Math.min(firstBlockedOrder.get(chain) ?? Infinity, t.order));
+  }
+  const isBlocked = (t: (typeof engineTasksBase)[number]) =>
+    blockedTaskIds.has(t.id) || t.order > (firstBlockedOrder.get(taskChainKey(t)) ?? Infinity);
+  const blockedTasks = engineTasksBase
+    .filter(isBlocked)
+    .map((t) => ({ taskId: t.id, hours: t.pendingHours }));
+
+  const engineTasks: EngineTask[] = engineTasksBase
+    .filter((t) => !deferredPastHorizon.has(t.id) && !isBlocked(t))
+    .map((t) => {
+      const minWeekQuarter = minWeekQuarterByTask.get(t.id);
+      return {
+        ...t,
+        pendingHours: roundUpToPlanningQuarterHours(t.pendingHours),
+        rawPendingHours: t.pendingHours,
+        // Owner-pinning would collapse the candidate pool to 1 person, making
+        // a requiredWorkers>1 task infeasible: chooseOwners never pins those.
+        ownerPersonId: ownerByTask.get(t.id) ?? null,
+        ...(minWeekQuarter !== undefined ? { minWeekQuarter } : {}),
+      };
+    });
+
+  // Semana futura con un proceso vencido y otro posterior de su cadena ya colocado antes de ella.
+  const upcomingBeforeWeek = new Set(
+    args.scope.outside
+      .filter((r) => r.date.getTime() >= today.getTime() && r.date.getTime() < weekStart.getTime())
+      .map((r) => r.taskId),
+  );
+  const lastUpcomingOrder = new Map<string, number>();
+  for (const t of tasksRaw) {
+    if (t.isCompleted || !upcomingBeforeWeek.has(t.id)) continue;
+    const chain = taskChainKey(t);
+    lastUpcomingOrder.set(chain, Math.max(lastUpcomingOrder.get(chain) ?? -Infinity, t.order));
+  }
+  const overtakenTaskIds = engineTasks
+    .filter((t) => t.order < (lastUpcomingOrder.get(taskChainKey(t)) ?? -Infinity))
+    .map((t) => t.id);
+
   const deferredTasks = engineTasksBase
-    .filter((t) => deferredPastHorizon.has(t.id))
+    .filter((t) => deferredPastHorizon.has(t.id) && !isBlocked(t))
     .map((t) => ({ taskId: t.id, hours: t.pendingHours }));
 
   const waitHoursByProcess = new Map(
@@ -880,7 +688,7 @@ export async function loadSolverInput(args: {
               planningTotalsByTaskId.get(task.id)?.remainingWorkHours ?? 0,
           },
           {
-            priorPlannedHours: priorPlannedHoursByTask.get(task.id) ?? 0,
+            priorPlannedHours: coveredHoursByTask.get(task.id) ?? 0,
           },
         ),
       ),
@@ -906,7 +714,8 @@ export async function loadSolverInput(args: {
     overridesByPerson,
     firstSchedulableDayIndex,
     firstSchedulableWeekQuarter,
-    fixedAssignments,
+    // Lo que no se regenera se queda en la BD y va como franja ocupada: no pasa por el solver.
+    fixedAssignments: [],
     bookedHours,
     busySlots,
     deferredTasks,
@@ -915,9 +724,9 @@ export async function loadSolverInput(args: {
     horizonDays,
   };
 
-  if (assignmentsForStability.length > 0) {
+  if (args.scope.replaced.length > 0) {
     const rawPreviousHours = buildPreviousHoursFromAssignments(
-      assignmentsForStability,
+      args.scope.replaced,
       weekStart,
       halfDoneIds,
     );
@@ -939,7 +748,14 @@ export async function loadSolverInput(args: {
 
   const naveIdByTaskId = new Map(tasksRaw.map((task) => [task.id, task.naveId]));
 
-  return { ...input, workOrderNumberById, naveIdByTaskId };
+  return {
+    ...input,
+    workOrderNumberById,
+    naveIdByTaskId,
+    blockedTasks,
+    ownerWarnings,
+    overtakenTaskIds,
+  };
 }
 
 export type { PlanningWeights };

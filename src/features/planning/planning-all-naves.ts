@@ -1,9 +1,10 @@
 import { loadActiveNavesOrdered } from "@/features/naves/active-naves";
 import { assertActiveNavesSchedulableTasksHaveOpenWorkOrder } from "@/features/work-orders/require-for-planning";
 import { assertSchedulableTransportTasksHaveOperators } from "@/features/projects/transport-operators";
-import { getPriorPlanningAssignments } from "@/features/planning/prior-week-planning";
 import { getMondayOf } from "@/lib/week";
 import type { PlanFrom } from "@/features/planning/plan-from";
+import { loadReplanScope } from "./replan-scope";
+import { planningHorizonDays } from "./saturday";
 import {
   generateGlobalPlanning,
   type GenerateGlobalPlanningResult,
@@ -18,34 +19,32 @@ export async function generatePlanningAllNaves(args: {
   planFrom?: PlanFrom;
   planFromAt?: Date;
   clearFutureDrafts?: boolean;
+  /** Instante real, el mismo para todas las semanas de un mismo job. */
+  now?: Date;
 }): Promise<GenerateGlobalPlanningResult> {
   const naves = await loadActiveNavesOrdered();
   const weekStart = getMondayOf(args.weekStart);
 
-  await assertActiveNavesSchedulableTasksHaveOpenWorkOrder({
-    naveIds: naves.map((nave) => nave.id),
+  const naveIds = naves.map((nave) => nave.id);
+  const scope = await loadReplanScope({
+    naveIds,
     weekStart,
+    horizonDays: await planningHorizonDays(weekStart, naveIds),
+    planFrom: args.planFrom,
     planFromAt: args.planFromAt,
+    clearFutureDrafts: args.clearFutureDrafts,
+    now: args.now,
   });
 
-  const priorWeekAssignmentsByNave = new Map(
-    await Promise.all(
-      naves.map(async (nave) => [
-        nave.id,
-        await getPriorPlanningAssignments({
-          naveId: nave.id,
-          beforeWeekStart: weekStart,
-          includeDraftPriorWeeks: true,
-        }),
-      ] as const),
-    ),
-  );
-
+  await assertActiveNavesSchedulableTasksHaveOpenWorkOrder({
+    naveIds,
+    coveredHoursByTask: scope.coveredHoursByTask,
+    now: scope.now,
+  });
   await assertSchedulableTransportTasksHaveOperators({
-    naveIds: naves.map((nave) => nave.id),
-    weekStart,
-    planFromAt: args.planFromAt,
-    priorWeekAssignmentsByNave,
+    naveIds,
+    coveredHoursByTask: scope.coveredHoursByTask,
+    now: scope.now,
   });
 
   return generateGlobalPlanning({
@@ -54,6 +53,7 @@ export async function generatePlanningAllNaves(args: {
     planFrom: args.planFrom,
     planFromAt: args.planFromAt,
     clearFutureDrafts: args.clearFutureDrafts,
+    scope,
     naves: naves.map((nave) => ({ id: nave.id, codigo: nave.codigo })),
   });
 }

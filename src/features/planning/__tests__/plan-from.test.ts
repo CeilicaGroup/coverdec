@@ -76,6 +76,11 @@ describe("defaultPlanFromDateIso", () => {
     expect(defaultPlanFromDateIso(weekStart, at)).toBe("2026-05-06");
   });
 
+  it("today is the Madrid day, not the UTC one", () => {
+    // 00:30 del miércoles en Madrid (CEST).
+    expect(defaultPlanFromDateIso(weekStart, new Date("2026-05-05T22:30:00.000Z"))).toBe("2026-05-06");
+  });
+
   it("defaults to monday when today is before the work week", () => {
     const at = new Date("2026-05-01T12:00:00.000Z");
     expect(defaultPlanFromDateIso(weekStart, at)).toBe("2026-05-04");
@@ -136,6 +141,14 @@ describe("relaxFirstSchedulableDayForChain", () => {
       firstSchedulableDayIndex: 0,
       firstSchedulableWeekQuarter: undefined,
     });
+  });
+
+  it("never goes below the floor (chosen day or today in the week in progress)", () => {
+    expect(relaxFirstSchedulableDayForChain(2, undefined, [0, 96], 2)).toEqual({
+      firstSchedulableDayIndex: 2,
+      firstSchedulableWeekQuarter: undefined,
+    });
+    expect(relaxFirstSchedulableDayForChain(3, undefined, [0], 1).firstSchedulableDayIndex).toBe(1);
   });
 
   it("keeps plan-from bounds when chain does not require earlier days", () => {

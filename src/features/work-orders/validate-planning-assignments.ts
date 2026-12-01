@@ -4,18 +4,25 @@ import {
   buildTaskWorkerLimitMap,
   buildWorkOrderWorkerLimitMap,
 } from "@/features/planning/validate-assignments";
+import { todayPlanningDate } from "./plan-executor-changes";
 
 type Tx = Prisma.TransactionClient;
 
+/**
+ * Lo que queda por hacer de cada OT lo hace el número de operarios permitido. Lo pasado y lo
+ * completado es historia y no cuenta. Se mira día a día: cambiar de persona a mitad de semana
+ * (lo que ya estaba, de una; lo regenerado, de otra) es válido.
+ */
 export async function assertPlanningAssignmentsWorkOrderWorkers(
   tx: Tx,
   planningId: string,
 ): Promise<void> {
   const rows = await tx.planningAssignment.findMany({
-    where: { planningId },
+    where: { planningId, date: { gte: todayPlanningDate() }, task: { isCompleted: false } },
     select: {
       taskId: true,
       personId: true,
+      date: true,
       isOverride: true,
       task: {
         select: {
@@ -50,10 +57,12 @@ export async function assertPlanningAssignmentsWorkOrderWorkers(
       .map((r) => ({ taskId: r.taskId, personId: r.personId })),
   );
 
-  assertSingleWorkerPerWorkOrder(
-    rows.map((r) => ({ taskId: r.taskId, personId: r.personId })),
-    workOrderIdByTaskId,
-    workOrderNumberById,
-    { limitByWorkOrderId: buildWorkOrderWorkerLimitMap(limitByTaskId, workOrderIdByTaskId) },
-  );
+  for (const date of new Set(rows.map((r) => r.date.getTime()))) {
+    assertSingleWorkerPerWorkOrder(
+      rows.filter((r) => r.date.getTime() === date),
+      workOrderIdByTaskId,
+      workOrderNumberById,
+      { limitByWorkOrderId: buildWorkOrderWorkerLimitMap(limitByTaskId, workOrderIdByTaskId) },
+    );
+  }
 }

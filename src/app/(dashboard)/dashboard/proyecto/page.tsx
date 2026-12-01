@@ -53,6 +53,8 @@ import {
   getPriorPlanningAssignmentsForScope,
   mergePlannedEndByProject,
 } from "@/features/planning/prior-week-planning";
+import { loadCoveredHoursByTask } from "@/features/planning/planning-coverage";
+import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import { getPlanningWeekMeta } from "@/features/planning/queries";
 import { PlanningEmptyNotice } from "../../_components/planning-empty-notice";
 import { computeTaskProgress } from "@/features/planning/task-progress";
@@ -110,6 +112,17 @@ export default async function ProyectoPage({
   const assignments = toPlanningAssignmentSlices(planning?.assignments ?? []);
   const priorPlannedHoursByTask = buildPriorPlannedHoursByTaskId(priorAssignments);
 
+  const coveredHoursByTask = await loadCoveredHoursByTask({
+    where: {
+      planning: {
+        weekStart: { not: getMondayOf(weekStart) },
+        ...(naveScope ? { naveId: { in: naveScope } } : {}),
+      },
+    },
+    extraRows: planning?.assignments,
+  });
+  const today = todayPlanningDate();
+
   const planningMeta =
     view === "plan"
       ? await getPlanningWeekMeta({ naveScope, weekStart })
@@ -160,20 +173,24 @@ export default async function ProyectoPage({
   const actualItemsByTask = buildActualItemsByTask(actualEntries);
 
   const projectsWithLoad = projects
-    .map((p) => ({
-      project: p,
-      risk: riskFromPlannedEnd(p.deliveryDate, plannedEndByProject.get(p.id) ?? null),
-      pending: p.tasks.reduce((acc, t) => {
+    .map((p) => {
+      const pending = p.tasks.reduce((acc, t) => {
         const remaining = Math.max(0, t.estimatedHours - t.doneHours);
-        const prior = priorPlannedHoursByTask.get(t.id) ?? 0;
-        const thisWeek = (byProject.get(p.id) ?? [])
-          .filter((a) => a.task.id === t.id)
-          .reduce((sum, a) => sum + a.hours, 0);
-        return acc + Math.max(0, remaining - prior - thisWeek);
-      }, 0),
+        return acc + Math.max(0, remaining - (coveredHoursByTask.get(t.id) ?? 0));
+      }, 0);
+      const plannedEnd = plannedEndByProject.get(p.id) ?? null;
+      return {
+      project: p,
+      // Un plan que ya ha pasado no dice cuándo acabará lo que falta.
+      risk: riskFromPlannedEnd(
+        p.deliveryDate,
+        pending > 0 && plannedEnd && plannedEnd < today ? null : plannedEnd,
+      ),
+      pending,
       scheduledHours: (byProject.get(p.id) ?? []).reduce((acc, a) => acc + a.hours, 0),
       actualHours: (actualByProject.get(p.id) ?? []).reduce((acc, e) => acc + e.hours, 0),
-    }))
+      };
+    })
     .filter((row) => row.pending > 0 || projectIdsWithData.has(row.project.id))
     .sort((a, b) => {
       const aDate = a.project.deliveryDate?.getTime() ?? Number.MAX_SAFE_INTEGER;

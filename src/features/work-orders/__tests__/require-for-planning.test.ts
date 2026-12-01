@@ -60,7 +60,6 @@ describe("assertNaveSchedulableTasksHaveOpenWorkOrder", () => {
     await expect(
       assertNaveSchedulableTasksHaveOpenWorkOrder({
         naveId: "nave-1",
-        weekStart: new Date("2026-06-01T00:00:00.000Z"),
       }),
     ).rejects.toThrow("sin OT abierta");
   });
@@ -85,9 +84,32 @@ describe("assertNaveSchedulableTasksHaveOpenWorkOrder", () => {
     await expect(
       assertNaveSchedulableTasksHaveOpenWorkOrder({
         naveId: "nave-1",
-        weekStart: new Date("2026-06-01T00:00:00.000Z"),
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("ignores tasks already covered from today on; what is overdue is not covered", async () => {
+    prismaTaskFindMany.mockResolvedValue([
+      {
+        id: "t1",
+        process: "EMBALAJE",
+        systemKind: null,
+        estimatedHours: 4,
+        isCompleted: false,
+        workOrderId: null,
+        workOrder: null,
+        project: { name: "Proyecto" },
+        lamp: { name: "L1" },
+        processDefinition: { label: "Embalaje" },
+      },
+    ]);
+    const check = (hours: number) =>
+      assertNaveSchedulableTasksHaveOpenWorkOrder({
+        naveId: "nave-1",
+        coveredHoursByTask: new Map([["t1", hours]]),
+      });
+    await expect(check(4)).resolves.toBeUndefined();
+    await expect(check(3)).rejects.toThrow("sin OT abierta");
   });
 
   it("passes when schedulable tasks have an open work order", async () => {
@@ -109,7 +131,6 @@ describe("assertNaveSchedulableTasksHaveOpenWorkOrder", () => {
     await expect(
       assertNaveSchedulableTasksHaveOpenWorkOrder({
         naveId: "nave-1",
-        weekStart: new Date("2026-06-01T00:00:00.000Z"),
       }),
     ).resolves.toBeUndefined();
   });
@@ -133,7 +154,6 @@ describe("assertNaveSchedulableTasksHaveOpenWorkOrder", () => {
     await expect(
       assertNaveSchedulableTasksHaveOpenWorkOrder({
         naveId: "nave-1",
-        weekStart: new Date("2026-06-01T00:00:00.000Z"),
       }),
     ).resolves.toBeUndefined();
   });
@@ -157,7 +177,6 @@ describe("assertNaveSchedulableTasksHaveOpenWorkOrder", () => {
     await expect(
       assertNaveSchedulableTasksHaveOpenWorkOrder({
         naveId: "nave-1",
-        weekStart: new Date("2026-06-01T00:00:00.000Z"),
       }),
     ).resolves.toBeUndefined();
   });

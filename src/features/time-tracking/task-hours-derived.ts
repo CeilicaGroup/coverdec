@@ -17,10 +17,15 @@ export async function loadDoneHoursByTaskIds(
   tx: Tx,
   taskIds: string[],
   at: Date = new Date(),
+  /** Solo registros empezados desde este instante. */
+  startedFrom?: Date,
 ): Promise<Map<string, number>> {
   if (taskIds.length === 0) return new Map();
   const entries = await tx.timeEntry.findMany({
-    where: { taskId: { in: taskIds } },
+    where: {
+      taskId: { in: taskIds },
+      ...(startedFrom ? { startedAt: { gte: startedFrom } } : {}),
+    },
     select: { taskId: true, startedAt: true, endedAt: true, hours: true },
   });
   const doneByTaskId = new Map<string, number>();
@@ -32,12 +37,12 @@ export async function loadDoneHoursByTaskIds(
   return doneByTaskId;
 }
 
-/** Operario con más horas registradas por tarea (para fijar continuidad). */
-export async function loadPrimaryWorkerByTaskIds(
+/** Horas registradas por tarea y operario. */
+export async function loadDoneHoursByTaskPerson(
   tx: Tx,
   taskIds: string[],
   at: Date = new Date(),
-): Promise<Map<string, string>> {
+): Promise<Map<string, Map<string, number>>> {
   if (taskIds.length === 0) return new Map();
   const entries = await tx.timeEntry.findMany({
     where: {
@@ -65,6 +70,16 @@ export async function loadPrimaryWorkerByTaskIds(
     }
     byPerson.set(personId, (byPerson.get(personId) ?? 0) + hours);
   }
+  return hoursByTaskPerson;
+}
+
+/** Operario con más horas registradas por tarea (para fijar continuidad). */
+export async function loadPrimaryWorkerByTaskIds(
+  tx: Tx,
+  taskIds: string[],
+  at: Date = new Date(),
+): Promise<Map<string, string>> {
+  const hoursByTaskPerson = await loadDoneHoursByTaskPerson(tx, taskIds, at);
   const ownerByTask = new Map<string, string>();
   for (const [taskId, byPerson] of hoursByTaskPerson) {
     let bestPerson: string | null = null;

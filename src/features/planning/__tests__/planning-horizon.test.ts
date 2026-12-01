@@ -146,7 +146,7 @@ describe("planning-horizon", () => {
     expect(
       isHorizonEmptyWeekError(
         new Error(
-          "No quedan horas por planificar en esta semana: el trabajo ya está cubierto en borradores de semanas anteriores.",
+          "No quedan horas por planificar en esta semana: el trabajo ya está cubierto en otras semanas.",
         ),
       ),
     ).toBe(true);

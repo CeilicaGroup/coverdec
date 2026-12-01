@@ -74,6 +74,7 @@ import {
   buildPriorPlannedHoursByTaskId,
   getPriorPlanningAssignmentsForScope,
 } from "@/features/planning/prior-week-planning";
+import { loadCoveredHoursByTask } from "@/features/planning/planning-coverage";
 import { WeekProgressBar } from "@/components/week-progress-bar";
 import { getPlanningViewModeForContext } from "@/features/planning/planning-view-mode-server";
 import {
@@ -164,6 +165,16 @@ export default async function ResumenPage({
     priorAssignments,
   );
 
+  const coveredHoursByTask = await loadCoveredHoursByTask({
+    where: {
+      planning: {
+        weekStart: { not: getMondayOf(weekStart) },
+        ...(naveScope ? { naveId: { in: naveScope } } : {}),
+      },
+    },
+    extraRows: planning?.assignments,
+  });
+
   const summary = summarizePlanning(planning);
   const usedByDay = mergeHoursByDay(summary.byDay, crossNaveHours.byDay);
   const totalUsedHours = summary.totalHours + crossNaveHours.totalHours;
@@ -175,6 +186,7 @@ export default async function ResumenPage({
   const projectSummaryOptions = {
     priorPlannedHoursByTask,
     priorPlannedEndByProject,
+    coveredHoursByTask,
   };
   const allProjects = summarizeAllActiveProjects(
     projects,
@@ -186,7 +198,7 @@ export default async function ResumenPage({
     projects,
     planning,
     priorPlannedHoursByProject,
-    { priorPlannedHoursByTask },
+    { coveredHoursByTask },
   );
 
   const unassignedHours = unassignedProjects.reduce(

@@ -59,14 +59,16 @@ export async function loadOpenTasksWithAssignments(
 }
 
 /**
- * Solo se cambia de hoy en adelante: las franjas de días pasados son historia
- * y no se borran, copian ni cuentan para choques.
+ * Solo se cambia de hoy en adelante (o desde donde se regenera): las franjas
+ * anteriores son historia y no se borran, copian ni cuentan para choques.
  */
-export function keepAssignmentsFromToday(tasks: ExecutorTask[]): ExecutorTask[] {
-  const today = todayPlanningDate().getTime();
+export function keepAssignmentsFromToday(
+  tasks: ExecutorTask[],
+  from: Date = todayPlanningDate(),
+): ExecutorTask[] {
   return tasks.map((t) => ({
     ...t,
-    assignments: t.assignments.filter((a) => a.date.getTime() >= today),
+    assignments: t.assignments.filter((a) => a.date.getTime() >= from.getTime()),
   }));
 }
 
@@ -171,33 +173,19 @@ export async function applyExecutorsToPlannedTasks(
       });
     }
 
-    const templateRows = plan.templateRowIds
-      .map((id) => rowById.get(id))
-      .filter((row): row is ExecutorTaskRow => row != null);
-
-    for (const personId of plan.personIdsToAdd) {
-      if (templateRows.length === 0) continue;
-      addedPersonIds.add(personId);
-      for (const row of templateRows) addedDates.set(row.date.getTime(), row.date);
-      await tx.planningAssignment.createMany({
-        data: templateRows.map((row) => ({
-          planningId: row.planningId,
-          taskId: task.id,
-          personId,
-          date: row.date,
-          startSlot: row.startSlot,
-          endSlot: row.endSlot,
-          hours: row.hours,
-          process: row.process,
-          isAfternoon: row.isAfternoon,
-          isOverride: true,
-        })),
+    if (plan.rowsToAdd.length > 0) {
+      const additions = plan.rowsToAdd.map(({ personId, templateRowId }) => {
+        const { id: _id, ...row } = rowById.get(templateRowId)!;
+        addedPersonIds.add(personId);
+        addedDates.set(row.date.getTime(), row.date);
+        return { ...row, taskId: task.id, personId, isOverride: true };
       });
+      await tx.planningAssignment.createMany({ data: additions });
     }
 
     // Remaining rows (kept people's, usually the solver's, and past days')
     // must be overrides too: the worker cap counts only override people, and
-    // regenerating the week keeps only override rows for this task.
+    // regenerating the week keeps its future rows only if they are overrides.
     await tx.planningAssignment.updateMany({
       where: { taskId: task.id, isOverride: false },
       data: { isOverride: true },
@@ -216,10 +204,14 @@ export async function applyExecutorsToPlannedTasks(
 /**
  * Tras generar planning(s): aplica los operarios guardados en las OT cuyas
  * tareas acaban de recibir franjas del solver (no manuales). El responsable ya
- * llega como dueño al solver; aquí se añade el apoyo. Lo que no se pueda
- * aplicar no tumba el planning: vuelve como aviso.
+ * llega como dueño al solver; aquí se añade el apoyo. Solo desde `from` (lo que
+ * se acaba de regenerar): lo anterior no se toca. Lo que no se pueda aplicar no
+ * tumba el planning: vuelve como aviso.
  */
-export async function applyStoredWorkOrderExecutors(planningIds: string[]): Promise<string[]> {
+export async function applyStoredWorkOrderExecutors(
+  planningIds: string[],
+  from: Date = todayPlanningDate(),
+): Promise<string[]> {
   if (planningIds.length === 0) return [];
   const workOrders = await prisma.workOrder.findMany({
     where: {
@@ -228,7 +220,9 @@ export async function applyStoredWorkOrderExecutors(planningIds: string[]): Prom
       tasks: {
         some: {
           isCompleted: false,
-          assignments: { some: { planningId: { in: planningIds }, isOverride: false } },
+          assignments: {
+            some: { planningId: { in: planningIds }, isOverride: false, date: { gte: from } },
+          },
         },
       },
     },
@@ -246,17 +240,28 @@ export async function applyStoredWorkOrderExecutors(planningIds: string[]): Prom
   for (const wo of workOrders) {
     const personIds = wo.executors.map((e) => e.personId);
     const responsable = wo.executors[0]!;
-    const tasks = keepAssignmentsFromToday(await loadOpenTasksWithAssignments(prisma, wo.id)).filter(
-      (t) => t.assignments.length > 0,
-    );
+    const tasks = keepAssignmentsFromToday(
+      await loadOpenTasksWithAssignments(prisma, wo.id),
+      from,
+    ).filter((t) => t.assignments.length > 0);
     if (tasks.some((t) => !t.assignments.some((a) => a.personId === responsable.personId))) {
       warnings.push(
         `OT ${wo.number}: no se pudo planificar con ${responsable.person.iniciales} (sin hueco o ausente); revisa sus operarios.`,
       );
       continue;
     }
+    // Lo manual que se ha conservado de otro operario cubre horas: no se borra, se avisa.
+    const own = tasks.map((t) => ({
+      ...t,
+      assignments: t.assignments.filter((a) => personIds.includes(a.personId)),
+    }));
+    if (own.some((t, i) => t.assignments.length < tasks[i]!.assignments.length)) {
+      warnings.push(
+        `OT ${wo.number}: quedan franjas puestas a mano de otro operario; revisa sus operarios.`,
+      );
+    }
     try {
-      await prisma.$transaction((tx) => applyExecutorsToPlannedTasks(tx, tasks, personIds));
+      await prisma.$transaction((tx) => applyExecutorsToPlannedTasks(tx, own, personIds));
     } catch (err) {
       const message = getErrorMessage(err);
       log.warn({ workOrderId: wo.id, personIds, err: message }, "stored executors not applied");

@@ -303,12 +303,19 @@ describe("planning de varias semanas: borradores posteriores", () => {
     expect(await prisma.planning.count({ where: { weekStart: { gt: WEEK } } })).toBe(0);
   });
 
-  it("generar solo una semana no borra los borradores posteriores ni duplica la imprevista", async () => {
+  it("generar solo una semana no borra los borradores posteriores ni duplica lo que ya está en ellos", async () => {
     const before = await snapshot();
-    expect((await runJob("WEEK")).status).toBe(PlanningJobStatus.COMPLETED);
+    // Todo está colocado en la semana siguiente: aquí no queda nada.
+    const nothing = await runJob("WEEK");
+    expect(nothing.status).toBe(PlanningJobStatus.FAILED);
+    expect(nothing.error).toMatch(/ya está cubierto en otras semanas/);
+    expect(await snapshot()).toEqual(before);
 
-    const after = await snapshot();
-    expect(after.assignments).toEqual(expect.arrayContaining(before.assignments));
-    expect(await plannedTaskIds(WEEK)).not.toContain(adHocId);
+    afterJobs.length = 0;
+    const { tasks } = await createPlannableLamp(world, { name: "Nueva" });
+    await loginAs(world.users.admin.email);
+    expect((await runJob("WEEK")).status).toBe(PlanningJobStatus.COMPLETED);
+    expect((await snapshot()).assignments).toEqual(expect.arrayContaining(before.assignments));
+    expect(new Set(await plannedTaskIds(WEEK))).toEqual(new Set(tasks.map((t) => t.id)));
   });
 });

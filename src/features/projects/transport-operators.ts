@@ -4,10 +4,6 @@ import {
   computeTaskPlanningTotals,
   loadDoneHoursByTaskIds,
 } from "@/features/time-tracking/task-hours-derived";
-import {
-  buildPriorPlannedHoursByTaskId,
-  type PriorPlanningAssignment,
-} from "@/features/planning/prior-week-planning";
 import { personNaveId } from "@/features/people/person-naves";
 import { TRANSPORT_PROCESS_CODE } from "@/features/projects/transport-tasks";
 
@@ -42,11 +38,10 @@ export function formatMissingTransportOperatorError(
 
 export async function assertSchedulableTransportTasksHaveOperators(args: {
   naveIds: string[];
-  weekStart: Date;
-  planFromAt?: Date;
-  priorWeekAssignmentsByNave?: Map<string, PriorPlanningAssignment[]>;
+  coveredHoursByTask: Map<string, number>;
+  now?: Date;
 }): Promise<void> {
-  const planFromAt = args.planFromAt ?? new Date();
+  const { coveredHoursByTask } = args;
   const people = await prisma.person.findMany({
     where: {
       isActive: true,
@@ -84,15 +79,10 @@ export async function assertSchedulableTransportTasksHaveOperators(args: {
 
   if (tasksRaw.length === 0) return;
 
-  const priorPlannedHoursByTask = buildPriorPlannedHoursByTaskId(
-    args.priorWeekAssignmentsByNave
-      ? [...args.priorWeekAssignmentsByNave.values()].flat()
-      : [],
-  );
   const doneHoursByTask = await loadDoneHoursByTaskIds(
     prisma,
     tasksRaw.map((task) => task.id),
-    planFromAt,
+    args.now,
   );
 
   const schedulable: TransportOperatorCheckRow[] = [];
@@ -100,7 +90,7 @@ export async function assertSchedulableTransportTasksHaveOperators(args: {
     const totals = computeTaskPlanningTotals({
       estimatedHours: task.estimatedHours,
       doneHours: doneHoursByTask.get(task.id) ?? 0,
-      priorPlannedHours: priorPlannedHoursByTask.get(task.id) ?? 0,
+      priorPlannedHours: coveredHoursByTask.get(task.id) ?? 0,
     });
     const pending = effectivePendingHours(
       {
@@ -109,7 +99,7 @@ export async function assertSchedulableTransportTasksHaveOperators(args: {
         pendingToPlanHours: totals.pendingToPlanHours,
         remainingWorkHours: totals.remainingWorkHours,
       },
-      { priorPlannedHours: priorPlannedHoursByTask.get(task.id) ?? 0 },
+      { priorPlannedHours: coveredHoursByTask.get(task.id) ?? 0 },
     );
     if (pending <= 0) continue;
     schedulable.push(task);

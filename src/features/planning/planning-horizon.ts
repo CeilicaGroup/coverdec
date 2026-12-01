@@ -5,6 +5,7 @@ import {
   computeTaskPlanningTotals,
   loadDoneHoursByTaskIds,
 } from "@/features/time-tracking/task-hours-derived";
+import { loadCoveredHoursByTask } from "@/features/planning/planning-coverage";
 import type { PlanningHorizonMode } from "@/features/planning/planning-horizon-schema";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -182,20 +183,23 @@ export async function countPendingPlanningHours(args: {
   naveId: string;
   beforeWeekStart: Date;
   projectId?: string;
+  now?: Date;
 }): Promise<PendingPlanningSnapshot> {
   const beforeMonday = getMondayOf(args.beforeWeekStart);
 
-  const [priorRows] = await Promise.all([
-    prisma.planningAssignment.findMany({
-      where: {
-        planning: {
-          naveId: args.naveId,
-          weekStart: { lt: beforeMonday },
-        },
+  // Misma regla que el motor; los borradores posteriores se van a rehacer.
+  const coveredByTask = await loadCoveredHoursByTask({
+    where: {
+      planning: {
+        naveId: args.naveId,
+        OR: [
+          { weekStart: { lt: beforeMonday } },
+          { weekStart: { gt: beforeMonday }, status: PlanningStatus.PUBLISHED },
+        ],
       },
-      select: { taskId: true, hours: true },
-    }),
-  ]);
+    },
+    now: args.now,
+  });
 
   const allTasks = await prisma.task.findMany({
     where: {
@@ -211,14 +215,10 @@ export async function countPendingPlanningHours(args: {
     },
   });
 
-  const priorByTask = new Map<string, number>();
-  for (const row of priorRows) {
-    priorByTask.set(row.taskId, (priorByTask.get(row.taskId) ?? 0) + row.hours);
-  }
-
   const doneHoursByTask = await loadDoneHoursByTaskIds(
     prisma,
     allTasks.map((t) => t.id),
+    args.now,
   );
 
   let totalPendingHours = 0;
@@ -228,7 +228,7 @@ export async function countPendingPlanningHours(args: {
     const totals = computeTaskPlanningTotals({
       estimatedHours: task.estimatedHours,
       doneHours: doneHoursByTask.get(task.id) ?? 0,
-      priorPlannedHours: priorByTask.get(task.id) ?? 0,
+      priorPlannedHours: coveredByTask.get(task.id) ?? 0,
     });
     if (task.isCompleted || totals.pendingToPlanHours <= PENDING_DONE_THRESHOLD_HOURS) {
       continue;
@@ -280,6 +280,7 @@ export async function countPendingPlanningHoursAll(args: {
   naveIds: string[];
   beforeWeekStart: Date;
   projectId?: string;
+  now?: Date;
 }): Promise<PendingPlanningSnapshot> {
   let totalPendingHours = 0;
   const projectPendingHours = new Map<string, number>();
@@ -289,6 +290,7 @@ export async function countPendingPlanningHoursAll(args: {
       naveId,
       beforeWeekStart: args.beforeWeekStart,
       projectId: args.projectId,
+      now: args.now,
     });
     totalPendingHours += snapshot.totalPendingHours;
     for (const [projectId, hours] of snapshot.projectPendingHours) {

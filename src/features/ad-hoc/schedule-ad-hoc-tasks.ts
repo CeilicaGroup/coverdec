@@ -15,6 +15,9 @@ import {
   isFullDayAbsenceBlock,
   isRangeAbsence,
 } from "@/features/people/absence-model";
+import { coveredHoursByTask } from "@/features/planning/planning-coverage";
+import { madridDateIso, madridDayBounds } from "@/features/attendance/madrid-time";
+import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import type { OverrideAssignmentSlice } from "@/features/planning/planning-override-preserve";
 import { getMondayOf, isSameUtcDay, isoWeek } from "@/lib/week";
 
@@ -50,6 +53,7 @@ export interface ScheduleAdHocTasksArgs {
   onlyTaskIds?: Set<string>;
   /** Los borradores posteriores se van a borrar: no cuentan como colocados. */
   ignoreFutureDrafts?: boolean;
+  now?: Date;
   /** Sin él se asume la jornada estándar (8–14 y 15–17) todos los días. */
   availability?: AdHocAvailability;
 }
@@ -182,11 +186,13 @@ export async function countSchedulableAdHocTasksForNaves(
   naveIds: string[],
   weekStart: Date,
   ignoreFutureDrafts = false,
+  now?: Date,
 ): Promise<number> {
   let count = 0;
   for (const naveId of new Set(naveIds)) {
-    count += (await loadPendingAdHocTasksForScheduling(naveId, weekStart, ignoreFutureDrafts))
-      .length;
+    count += (
+      await loadPendingAdHocTasksForScheduling(naveId, weekStart, ignoreFutureDrafts, now)
+    ).length;
   }
   return count;
 }
@@ -211,8 +217,8 @@ export async function loadAdHocNaveIdByTaskId(
  * Imprevistas con horas por colocar en la semana `weekStart`:
  * - Si ya está colocada en una semana posterior, no se toca (se replanifica desde allí), salvo
  *   que sea un borrador que se va a borrar (`ignoreFutureDrafts`).
- * - Lo colocado en semanas anteriores que aún no ha pasado (desde hoy) cuenta como cubierto;
- *   lo que ya pasó sin completarse vuelve a planificarse.
+ * - Lo colocado desde hoy en esta semana o en las anteriores cuenta como cubierto
+ *   (`coveredHoursByTask`); lo que ya pasó sin completarse vuelve a planificarse.
  * - Se planifica lo pendiente: estimado − fichado − cubierto.
  */
 export async function loadPendingAdHocTasksForScheduling(
@@ -221,9 +227,9 @@ export async function loadPendingAdHocTasksForScheduling(
   ignoreFutureDrafts = false,
   now: Date = new Date(),
 ): Promise<PendingAdHocTaskForScheduling[]> {
-  const monday = utcDayStart(weekStart);
-  const nextWeekStart = new Date(monday.getTime() + 7 * DAY_MS);
-  const today = utcDayStart(now);
+  const nextWeekStart = new Date(utcDayStart(weekStart).getTime() + 7 * DAY_MS);
+  const today = todayPlanningDate(now);
+  const todayStart = madridDayBounds(madridDateIso(now)).start;
   const tasks = await prisma.task.findMany({
     where: {
       naveId,
@@ -243,10 +249,10 @@ export async function loadPendingAdHocTasksForScheduling(
       process: true,
       estimatedHours: true,
       participants: { select: { personId: true } },
-      timeEntries: { select: { userId: true, hours: true } },
+      timeEntries: { select: { userId: true, hours: true, startedAt: true } },
       assignments: {
-        where: { date: { lt: monday, gte: today } },
-        select: { date: true, startSlot: true, endSlot: true },
+        where: { date: { lt: nextWeekStart, gte: today } },
+        select: { taskId: true, date: true, startSlot: true, endSlot: true, hours: true },
       },
     },
     orderBy: { createdAt: "asc" },
@@ -254,17 +260,15 @@ export async function loadPendingAdHocTasksForScheduling(
 
   return tasks.flatMap((task) => {
     // Los participantes trabajan juntos: el avance es lo que más ha fichado uno de ellos.
-    const loggedByUser = new Map<string, number>();
-    for (const e of task.timeEntries) {
-      loggedByUser.set(e.userId, (loggedByUser.get(e.userId) ?? 0) + (e.hours ?? 0));
-    }
-    const logged = Math.max(0, ...loggedByUser.values());
-    // Una fila por participante y tramo: cada tramo cuenta una vez.
-    const chunks = new Map<string, number>();
-    for (const a of task.assignments) {
-      chunks.set(`${a.date.getTime()}|${a.startSlot}|${a.endSlot}`, a.endSlot - a.startSlot);
-    }
-    const covered = [...chunks.values()].reduce((sum, h) => sum + h, 0);
+    const loggedBy = (entries: typeof task.timeEntries) => {
+      const byUser = new Map<string, number>();
+      for (const e of entries) byUser.set(e.userId, (byUser.get(e.userId) ?? 0) + (e.hours ?? 0));
+      return Math.max(0, ...byUser.values());
+    };
+    const logged = loggedBy(task.timeEntries);
+    const loggedToday = loggedBy(task.timeEntries.filter((e) => e.startedAt >= todayStart));
+    const covered =
+      coveredHoursByTask(task.assignments, today, new Map([[task.id, loggedToday]])).get(task.id) ?? 0;
     const toPlan = roundUpToQuarter(Math.max(0, task.estimatedHours - logged - covered));
     if (toPlan <= 0) return [];
     return [
@@ -452,6 +456,7 @@ export async function buildAdHocPlanningAssignmentsForNave(
     args.naveId,
     args.weekStart,
     args.ignoreFutureDrafts,
+    args.now,
   );
   const availability = await loadAdHocAvailability(args.weekStart, pendingTasks);
   return scheduleAdHocTasksDetailed(pendingTasks, { ...args, availability });
@@ -464,6 +469,7 @@ export async function buildAdHocPlanningAssignmentsForNaves(args: {
   occupied: OccupiedAssignmentSlice[];
   alreadyPlannedTaskIds: Set<string>;
   ignoreFutureDrafts?: boolean;
+  now?: Date;
 }): Promise<AdHocScheduleResult> {
   const slices: OverrideAssignmentSlice[] = [];
   const unplaced: UnplacedAdHocHours[] = [];
@@ -478,6 +484,7 @@ export async function buildAdHocPlanningAssignmentsForNaves(args: {
       occupied,
       alreadyPlannedTaskIds,
       ignoreFutureDrafts: args.ignoreFutureDrafts,
+      now: args.now,
     });
     slices.push(...batch.slices);
     unplaced.push(...batch.unplaced);

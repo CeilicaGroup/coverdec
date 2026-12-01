@@ -19,6 +19,7 @@ import { loadActiveNaveIdsOrdered } from "@/features/naves/active-naves";
 import { assertPlanFromDateInWorkWeek } from "./plan-from";
 import { planningHorizonDays } from "./saturday";
 import { getMondayOf } from "@/lib/week";
+import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import {
   isPlanningGenerationError,
   planningErrorFromMessage,
@@ -107,6 +108,18 @@ function weekIsoFromDate(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
+/** Primera semana desde `weekStart` a la que aún le queda algún día laborable desde hoy. */
+async function firstWeekWithDaysLeft(weekStart: Date, naveIds: string[], today: Date): Promise<Date> {
+  let monday = getMondayOf(weekStart);
+  for (;;) {
+    const lastDay = new Date(
+      monday.getTime() + ((await planningHorizonDays(monday, naveIds)) - 1) * 24 * 3_600_000,
+    );
+    if (lastDay.getTime() >= today.getTime()) return monday;
+    monday = addWeeks(monday, 1);
+  }
+}
+
 export async function executePlanningJob(jobId: string): Promise<void> {
   const job = await prisma.planningJob.findUnique({ where: { id: jobId } });
   if (!job) {
@@ -125,9 +138,23 @@ export async function executePlanningJob(jobId: string): Promise<void> {
 
   try {
     const horizonMode = planningHorizonModeSchema.parse(job.horizonMode);
-    const weekStart = job.weekStart.toISOString().slice(0, 10);
     const maxWeeks = maxWeeksForMode(horizonMode);
     const naveIds = await loadActiveNaveIdsOrdered();
+    // Un único «ahora» para todas las semanas del job.
+    const now = new Date();
+    const today = todayPlanningDate(now);
+    const firstWeek = isMultiWeekMode(horizonMode)
+      ? await firstWeekWithDaysLeft(job.weekStart, naveIds, today)
+      : getMondayOf(job.weekStart);
+    const weekStart = weekIsoFromDate(firstWeek);
+    // Nada se coloca en el pasado, aunque la fecha elegida sea anterior a hoy.
+    const planFromDate = new Date(
+      Math.max(
+        firstWeek.getTime(),
+        today.getTime(),
+        job.planFromDate ? Date.parse(`${job.planFromDate}T00:00:00.000Z`) : 0,
+      ),
+    );
 
     let weekIndex = 0;
     let weeksGenerated = 0;
@@ -144,6 +171,7 @@ export async function executePlanningJob(jobId: string): Promise<void> {
       naveIds,
       beforeWeekStart: addWeeks(new Date(weekStart), 0),
       projectId,
+      now,
     });
     totalPendingBefore = initialSnapshot.totalPendingHours;
     projectPendingBefore = projectId
@@ -180,11 +208,9 @@ export async function executePlanningJob(jobId: string): Promise<void> {
           weekStart: new Date(weekIso),
           replaceDraft: true,
           clearFutureDrafts: weekIndex === 0 && isMultiWeekMode(horizonMode),
-          planFrom: weekIndex === 0 && job.planFromDate ? "DATE" : "WEEK_START",
-          planFromAt:
-            weekIndex === 0 && job.planFromDate
-              ? new Date(`${job.planFromDate}T00:00:00.000Z`)
-              : currentWeekStart,
+          planFrom: weekIndex === 0 ? "DATE" : "WEEK_START",
+          planFromAt: weekIndex === 0 ? planFromDate : currentWeekStart,
+          now,
         });
       } catch (err) {
         if (weekIndex > 0 && isHorizonEmptyWeekError(err)) {
@@ -192,6 +218,7 @@ export async function executePlanningJob(jobId: string): Promise<void> {
             naveIds,
             beforeWeekStart: addWeeks(getMondayOf(new Date(weekStart)), weekIndex),
             projectId,
+            now,
           });
           const projectPending = projectId
             ? (snapshot.projectPendingHours.get(projectId) ?? 0)
@@ -231,6 +258,7 @@ export async function executePlanningJob(jobId: string): Promise<void> {
         naveIds,
         beforeWeekStart: addWeeks(getMondayOf(new Date(weekStart)), weeksGenerated),
         projectId,
+        now,
       });
 
       const projectPending = projectId

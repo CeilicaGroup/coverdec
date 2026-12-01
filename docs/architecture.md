@@ -62,7 +62,20 @@ Tests de referencia: [`src/features/planning/engine/__tests__/scheduler.test.ts`
 
 ## Planning: compromiso de horas
 
-Al **generar** (o regenerar) un planning en borrador, las horas de cada `PlanningAssignment` se **descuentan** de `Task.pendingHours` en la misma transacción. Si se vuelve a generar la misma semana, primero se **restauran** las horas de las asignaciones anteriores de ese planning y luego se aplican las nuevas. El borrado de lo anterior (y, en horizontes de varias semanas, de los borradores posteriores) va en la misma transacción que escribe lo nuevo: si el solver o una validación falla, no cambia nada.
+Lo pendiente de planificar de una tarea no se guarda, se calcula: **estimado − fichado − cubierto**. La regla de «cubierto» es una sola ([`planning-coverage.ts`](src/features/planning/planning-coverage.ts)) y la usan el motor, las validaciones de OT y de transporte, el recuento del horizonte, las imprevistas y los pendientes de Resumen y Por proyecto (las barras de avance siguen siendo históricas):
+
+- Solo cubre lo planificado **de hoy en adelante**. Lo vencido y no hecho vuelve a estar pendiente; únicamente lo descuentan los fichajes o completar la tarea.
+- Lo de hoy cubre lo que falta por fichar hoy (plan de hoy − fichado hoy).
+- Un tramo que hacen dos operarios a la vez cuenta una vez.
+- Cuenta lo de cualquier semana que no se vaya a borrar (borrador o publicada); con horizonte de varias semanas, los borradores posteriores no cuentan.
+
+«Hoy» es la fecha real de Madrid (`todayPlanningDate`), fijada una vez por job y la misma para todas sus semanas. Ese instante, y no «Planificar desde», es también el que cierra los fichajes abiertos. El job no coloca en el pasado: la primera semana se planifica desde la mayor de hoy y la fecha elegida, y con varias semanas se empieza en la primera con algún día laborable por delante.
+
+**Regenerar** ([`replan-scope.ts`](src/features/planning/replan-scope.ts)) borra solo las filas **no manuales desde la fecha de corte**. Lo demás de la semana se **conserva tal cual** (lo pasado, lo que va de hoy a la fecha elegida y lo manual, fila a fila, no tarea a tarea): no pasa por el solver; le llega como horas cubiertas, como franjas ocupadas (`busySlots`, fundidas por persona y día y recortadas a su horario disponible en [`person-availability.ts`](src/features/planning/person-availability.ts)) y como fin de los procesos anteriores. El borrado (y, con varias semanas, el de los borradores posteriores) va en la misma transacción que escribe lo nuevo: si el solver o una validación falla, no cambia nada.
+
+**Quién hace lo pendiente de una OT** ([`choose-owners.ts`](src/features/work-orders/choose-owners.ts)): una sola persona; el elegido a mano, si no quien más horas lleva en la OT (también en sus tareas completadas) y si no el último planificado, siempre que esté activo, sea de la nave, tenga la especialidad y hueco esa semana; si no, el siguiente. Que hayan trabajado varios es un aviso, no un error. El elegido a mano que no está disponible no se sustituye: lo suyo (y los procesos siguientes de la cadena) queda sin planificar, con aviso. Si el elegido cambió y quedan franjas manuales del anterior, se conservan y se avisa. Las tareas de dos operarios las reparte el solver. El tope de operarios por tarea y OT se comprueba al generar sobre **lo nuevo**; al publicar, día a día sobre lo no completado de hoy en adelante.
+
+Si se genera una semana futura y queda un proceso vencido con otro posterior de su cadena ya colocado antes, se avisa («regenera antes la semana en curso»).
 
 ## Auth y roles
 

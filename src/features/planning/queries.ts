@@ -27,6 +27,7 @@ import {
   computeWeekProgress,
   computeWeekTaskMetrics,
 } from "@/features/planning/week-progress";
+import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import { isTaskClosedForPlanning } from "@/features/planning/task-planning-status";
 import { taskLampElementVisualSelect, lampElementTypeVisualSelect } from "@/features/planning/task-lamp-frame";
 import type {
@@ -1137,6 +1138,7 @@ function buildPlannedEndByProjectFromPlanning(
   return byProject;
 }
 
+/** Falta por planificar: lo no hecho que el planning no cubre de hoy en adelante (regla del motor). */
 function pendingToPlanHoursForTask(
   task: {
     id: string;
@@ -1144,14 +1146,11 @@ function pendingToPlanHoursForTask(
     doneHours: number;
     isCompleted: boolean;
   },
-  priorPlannedHoursByTask: Map<string, number>,
-  assignedThisWeekByTask: Map<string, number>,
+  coveredHoursByTask: Map<string, number>,
 ): number {
   if (task.isCompleted) return 0;
   const remaining = Math.max(0, task.estimatedHours - task.doneHours);
-  const prior = priorPlannedHoursByTask.get(task.id) ?? 0;
-  const assigned = assignedThisWeekByTask.get(task.id) ?? 0;
-  return Math.max(0, remaining - prior - assigned);
+  return Math.max(0, remaining - (coveredHoursByTask.get(task.id) ?? 0));
 }
 
 function pendingProcessesForProject(
@@ -1200,6 +1199,9 @@ export function summarizeAllActiveProjects(
   options: {
     priorPlannedHoursByTask?: Map<string, number>;
     priorPlannedEndByProject?: Map<string, Date>;
+    /** Horas cubiertas de hoy en adelante (`loadCoveredHoursByTask`). */
+    coveredHoursByTask?: Map<string, number>;
+    today?: Date;
   } = {},
 ): ActiveProjectRow[] {
   const assignedByProject = buildAssignedByProject(planning);
@@ -1207,6 +1209,8 @@ export function summarizeAllActiveProjects(
   const plannedEndThisWeekByProject = buildPlannedEndByProjectFromPlanning(planning);
   const priorPlannedHoursByTask = options.priorPlannedHoursByTask ?? new Map();
   const priorPlannedEndByProject = options.priorPlannedEndByProject ?? new Map();
+  const coveredHoursByTask = options.coveredHoursByTask ?? new Map();
+  const today = options.today ?? todayPlanningDate();
 
   const rows: ActiveProjectRow[] = [];
 
@@ -1236,11 +1240,7 @@ export function summarizeAllActiveProjects(
       openTasks.map((t) => {
         const priorTask = priorPlannedHoursByTask.get(t.id) ?? 0;
         const assignedTask = assignedThisWeekByTask.get(t.id) ?? 0;
-        const pendingToPlan = pendingToPlanHoursForTask(
-          t,
-          priorPlannedHoursByTask,
-          assignedThisWeekByTask,
-        );
+        const pendingToPlan = pendingToPlanHoursForTask(t, coveredHoursByTask);
         return computeWeekTaskMetrics({
           estimatedHours: t.estimatedHours,
           doneHours: t.doneHours,
@@ -1260,11 +1260,7 @@ export function summarizeAllActiveProjects(
 
     const pendingProcesses = pendingProcessesForProject(
       openTasks.map((task) => {
-        const pendingToPlan = pendingToPlanHoursForTask(
-          task,
-          priorPlannedHoursByTask,
-          assignedThisWeekByTask,
-        );
+        const pendingToPlan = pendingToPlanHoursForTask(task, coveredHoursByTask);
         const remaining = Math.max(0, task.estimatedHours - task.doneHours);
         return {
           ...task,
@@ -1294,7 +1290,11 @@ export function summarizeAllActiveProjects(
       doneProgressPct: progress.donePct,
       priorPlannedProgressPct: progress.priorPlannedPct,
       weekPlannedProgressPct: progress.weekPlannedPct,
-      risk: riskFromPlannedEnd(p.deliveryDate, lastPlannedDate),
+      // Un plan que ya ha pasado no dice cuándo acabará lo que falta.
+      risk: riskFromPlannedEnd(
+        p.deliveryDate,
+        lastPlannedDate && lastPlannedDate >= today ? lastPlannedDate : null,
+      ),
       daysLeft: daysUntil(p.deliveryDate),
       expectedCompletion: lastPlannedDate,
       pendingProcesses,
@@ -1342,12 +1342,17 @@ export function summarizeUnassignedProjects(
   planning: Awaited<ReturnType<typeof getPlanningForWeek>>,
   priorPlannedHoursByProject: Map<string, number> = new Map(),
   options: {
-    priorPlannedHoursByTask?: Map<string, number>;
+    /** Horas cubiertas de hoy en adelante (`loadCoveredHoursByTask`). */
+    coveredHoursByTask?: Map<string, number>;
+    today?: Date;
   } = {},
 ): UnassignedProjectRow[] {
   const assignedByProject = buildAssignedByProject(planning);
-  const assignedThisWeekByTask = buildAssignedHoursByTaskId(planning);
-  const priorPlannedHoursByTask = options.priorPlannedHoursByTask ?? new Map();
+  const coveredHoursByTask = options.coveredHoursByTask ?? new Map();
+  const today = options.today ?? todayPlanningDate();
+  const upcomingProjectIds = new Set(
+    (planning?.assignments ?? []).filter((a) => a.date >= today).map((a) => a.task.projectId),
+  );
   const rows: UnassignedProjectRow[] = [];
 
   for (const p of projects) {
@@ -1371,29 +1376,18 @@ export function summarizeUnassignedProjects(
       assignedThisWeekHours: assignedThisWeek,
     });
 
-    // Ya planificado al cierre de semanas anteriores (incl. borradores).
-    if (progress.progressBasePct >= 100) continue;
-
     const pendingHours = openTasks.reduce(
-      (acc, t) =>
-        acc +
-        pendingToPlanHoursForTask(t, priorPlannedHoursByTask, assignedThisWeekByTask),
+      (acc, t) => acc + pendingToPlanHoursForTask(t, coveredHoursByTask),
       0,
     );
-    if (pendingHours <= 1e-6 && assignedThisWeek <= 1e-6) continue;
-
-    const hasPlanning = planning != null;
-    if (hasPlanning && assignedThisWeek > 0) continue;
+    // Ya cubierto, o con algo aún por hacer esta semana.
+    if (pendingHours <= 1e-6 || upcomingProjectIds.has(p.id)) continue;
 
     const weekScopeHours = pendingHours + assignedThisWeek;
 
     const pendingProcesses = pendingProcessesForProject(
       openTasks.map((task) => {
-        const pendingToPlan = pendingToPlanHoursForTask(
-          task,
-          priorPlannedHoursByTask,
-          assignedThisWeekByTask,
-        );
+        const pendingToPlan = pendingToPlanHoursForTask(task, coveredHoursByTask);
         const remaining = Math.max(0, task.estimatedHours - task.doneHours);
         return {
           ...task,

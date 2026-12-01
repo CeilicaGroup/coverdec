@@ -17,7 +17,8 @@ const assertSchedulableTransportTasksHaveOperators = vi.hoisted(() =>
   vi.fn().mockResolvedValue(undefined),
 );
 
-const getPriorPlanningAssignments = vi.hoisted(() => vi.fn().mockResolvedValue([]));
+const scope = vi.hoisted(() => ({ now: new Date(0), coveredHoursByTask: new Map([["t1", 2]]) }));
+const loadReplanScope = vi.hoisted(() => vi.fn().mockResolvedValue(scope));
 
 vi.mock("@/features/work-orders/require-for-planning", () => ({
   assertActiveNavesSchedulableTasksHaveOpenWorkOrder,
@@ -27,9 +28,8 @@ vi.mock("@/features/projects/transport-operators", () => ({
   assertSchedulableTransportTasksHaveOperators,
 }));
 
-vi.mock("@/features/planning/prior-week-planning", () => ({
-  getPriorPlanningAssignments,
-}));
+vi.mock("@/features/planning/replan-scope", () => ({ loadReplanScope }));
+vi.mock("@/features/planning/saturday", () => ({ planningHorizonDays: async () => 5 }));
 
 vi.mock("@/features/planning/service", () => ({
   generateGlobalPlanning,
@@ -40,6 +40,7 @@ import { generatePlanningAllNaves } from "@/features/planning/planning-all-naves
 describe("generatePlanningAllNaves", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    loadReplanScope.mockResolvedValue(scope);
     loadActiveNavesOrdered.mockResolvedValue([
       { id: "nave-b", codigo: "B", nombre: "Nave B" },
       { id: "nave-a", codigo: "A", nombre: "Nave A" },
@@ -74,14 +75,18 @@ describe("generatePlanningAllNaves", () => {
     const weekStart = new Date("2026-06-01T00:00:00.000Z");
     const result = await generatePlanningAllNaves({ weekStart });
 
-    expect(assertActiveNavesSchedulableTasksHaveOpenWorkOrder).toHaveBeenCalledTimes(1);
-    expect(assertSchedulableTransportTasksHaveOperators).toHaveBeenCalledTimes(1);
+    // La misma cobertura para las validaciones y el motor.
+    const validation = { naveIds: ["nave-b", "nave-a"], coveredHoursByTask: scope.coveredHoursByTask, now: scope.now };
+    expect(loadReplanScope).toHaveBeenCalledTimes(1);
+    expect(assertActiveNavesSchedulableTasksHaveOpenWorkOrder).toHaveBeenCalledExactlyOnceWith(validation);
+    expect(assertSchedulableTransportTasksHaveOperators).toHaveBeenCalledExactlyOnceWith(validation);
     expect(generateGlobalPlanning).toHaveBeenCalledTimes(1);
     expect(generateGlobalPlanning).toHaveBeenCalledWith({
       weekStart,
       replaceDraft: undefined,
       planFrom: undefined,
       planFromAt: undefined,
+      scope,
       naves: [
         { id: "nave-b", codigo: "B" },
         { id: "nave-a", codigo: "A" },

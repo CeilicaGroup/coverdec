@@ -1,4 +1,5 @@
 import { getMondayOf, toUtcDay, weekDays } from "@/lib/week";
+import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const QUARTERS_PER_DAY = 24 * 4;
@@ -7,17 +8,22 @@ export function weekQuarterToDayIndex(weekQuarter: number): number {
   return Math.floor(weekQuarter / QUARTERS_PER_DAY);
 }
 
-/** Permite planificar días anteriores al ancla si la cadena de procesos lo exige. */
+/**
+ * Permite planificar días anteriores al ancla si la cadena de procesos lo exige, sin bajar de
+ * `floorDayIndex` (la semana en curso no se adelanta a lo elegido ni a hoy).
+ */
 export function relaxFirstSchedulableDayForChain(
   firstSchedulableDayIndex: number,
   firstSchedulableWeekQuarter: number | undefined,
   minWeekQuarters: Iterable<number | undefined>,
+  floorDayIndex = 0,
 ): { firstSchedulableDayIndex: number; firstSchedulableWeekQuarter?: number } {
   let chainMinDay = firstSchedulableDayIndex;
   for (const wq of minWeekQuarters) {
     if (wq === undefined) continue;
     chainMinDay = Math.min(chainMinDay, weekQuarterToDayIndex(wq));
   }
+  chainMinDay = Math.max(chainMinDay, floorDayIndex);
   if (chainMinDay >= firstSchedulableDayIndex) {
     return { firstSchedulableDayIndex, firstSchedulableWeekQuarter };
   }
@@ -66,7 +72,7 @@ export function defaultPlanFromDateIso(
   horizonDays: HorizonDays = 5,
 ): string {
   const { mondayIso, lastDayIso } = weekWorkdayIsoRange(weekStart, horizonDays);
-  const todayIso = toUtcDay(at).toISOString().slice(0, 10);
+  const todayIso = todayPlanningDate(at).toISOString().slice(0, 10);
   if (todayIso < mondayIso || todayIso > lastDayIso) return mondayIso;
   return todayIso;
 }

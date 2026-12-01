@@ -3,12 +3,7 @@ import { childLogger } from "@/lib/logger";
 import { runPlanningEngine, SolverInfeasibleError } from "./engine";
 import type { PlanFrom } from "@/features/planning/plan-from";
 import { loadSolverInput } from "./load-engine-input";
-import { isTaskClosedForPlanning } from "./task-planning-status";
-import {
-  getPriorPlanningAssignments,
-  getPriorPlanningAssignmentsForNaves,
-  sumPriorPlannedHoursByTaskId,
-} from "./prior-week-planning";
+import { loadReplanScope, type ReplanScope } from "./replan-scope";
 import {
   PlanningStatus,
   ProjectApprovalStatus,
@@ -33,24 +28,16 @@ import {
   assertSingleWorkerPerWorkOrder,
   buildTaskWorkerLimitMap,
   buildWorkOrderWorkerLimitMap,
-  findTasksWithMultipleWorkers,
 } from "@/features/planning/validate-assignments";
 import { buildWorkOrderIdByTaskId } from "@/features/work-orders/planning";
 import { applyStoredWorkOrderExecutors } from "@/features/work-orders/apply-work-order-executors";
 import { planningHorizonDays } from "./saturday";
 import type { EngineAssignment } from "./engine/types";
 import {
-  filterOverrideAssignments,
-  mergeOverrideAssignmentsAfterSolver,
-  type OverrideAssignmentSlice,
-} from "./planning-override-preserve";
-import {
-  buildAdHocPlanningAssignmentsForNave,
   buildAdHocPlanningAssignmentsForNaves,
   countSchedulableAdHocTasksForNaves,
   loadAdHocNaveIdByTaskId,
   adHocUnplacedWarnings,
-  type UnplacedAdHocHours,
 } from "@/features/ad-hoc/schedule-ad-hoc-tasks";
 
 export { hasRegistrosFromWeek } from "@/features/planning/planning-registros";
@@ -65,117 +52,13 @@ const PLANNING_WRITE_TX_MS = 30_000;
 /** Por debajo de 15 min de hueco sin colocar no bloqueamos el guardado del borrador. */
 const UNSCHEDULED_FAIL_THRESHOLD_HOURS = 0.25;
 
-function toOverrideSlice(
-  assignment: Pick<
-    OverrideAssignmentSlice,
-    "taskId" | "personId" | "date" | "startSlot" | "endSlot" | "hours" | "process" | "isAfternoon"
-  >,
-): OverrideAssignmentSlice {
-  return {
-    taskId: assignment.taskId,
-    personId: assignment.personId,
-    date: assignment.date,
-    startSlot: assignment.startSlot,
-    endSlot: assignment.endSlot,
-    hours: assignment.hours,
-    process: assignment.process,
-    isAfternoon: assignment.isAfternoon,
-  };
-}
-
-function toOccupiedSlice(
-  assignment: Pick<
-    EngineAssignment,
-    "taskId" | "personId" | "date" | "startSlot" | "endSlot"
-  >,
-) {
-  return {
-    taskId: assignment.taskId,
-    personId: assignment.personId,
-    date: assignment.date,
-    startSlot: assignment.startSlot,
-    endSlot: assignment.endSlot,
-  };
-}
-
-async function mergeSolverWithOverridesAndAdHoc(args: {
-  naveId?: string;
-  naveIds?: string[];
-  weekStart: Date;
-  firstSchedulableDayIndex: number;
-  overrideAssignments: Array<{
-    taskId: string;
-    personId: string;
-    date: Date;
-    startSlot: number;
-    endSlot: number;
-    hours: number;
-    process: string;
-    isAfternoon: boolean;
-  }>;
-  solverAssignments: EngineAssignment[];
-  tasks: Array<{ id: string; requiredWorkers?: number }>;
-  ignoreFutureDrafts?: boolean;
-}): Promise<{
-  mergedAssignments: EngineAssignment[];
-  adHocTaskIds: Set<string>;
-  overrideSlices: OverrideAssignmentSlice[];
-  adHocSlices: OverrideAssignmentSlice[];
-  adHocUnplaced: UnplacedAdHocHours[];
-}> {
-  const overrideSlices = args.overrideAssignments.map(toOverrideSlice);
-  const alreadyPlannedTaskIds = new Set(
-    overrideSlices.map((assignment) => assignment.taskId),
-  );
-  const occupied = [
-    ...args.solverAssignments.map(toOccupiedSlice),
-    ...overrideSlices,
-  ];
-
-  const { slices: adHocSlices, unplaced: adHocUnplaced } = args.naveIds
-    ? await buildAdHocPlanningAssignmentsForNaves({
-        naveIds: args.naveIds,
-        weekStart: args.weekStart,
-        firstSchedulableDayIndex: args.firstSchedulableDayIndex,
-        occupied,
-        alreadyPlannedTaskIds,
-        ignoreFutureDrafts: args.ignoreFutureDrafts,
-      })
-    : await buildAdHocPlanningAssignmentsForNave({
-        naveId: args.naveId!,
-        weekStart: args.weekStart,
-        firstSchedulableDayIndex: args.firstSchedulableDayIndex,
-        occupied,
-        alreadyPlannedTaskIds,
-      });
-
-  const adHocTaskIds = new Set(adHocSlices.map((assignment) => assignment.taskId));
-  const limitByTaskId = buildTaskWorkerLimitMap(args.tasks, overrideSlices);
-
-  assertSingleWorkerPerTask(args.solverAssignments, {
-    exemptTaskIds: adHocTaskIds,
-    limitByTaskId,
-  });
-
-  const mergedAssignments = mergeOverrideAssignmentsAfterSolver(
-    [...overrideSlices, ...adHocSlices],
-    args.solverAssignments,
-  );
-
-  assertSingleWorkerPerTask(mergedAssignments, {
-    exemptTaskIds: adHocTaskIds,
-    limitByTaskId,
-  });
-
-  return { mergedAssignments, adHocTaskIds, overrideSlices, adHocSlices, adHocUnplaced };
-}
-
 export interface GeneratePlanningArgs {
   naveId: string;
   weekStart: Date;
   replaceDraft?: boolean;
   planFrom?: PlanFrom;
   planFromAt?: Date;
+  now?: Date;
 }
 
 export interface GeneratedPlanning {
@@ -206,14 +89,14 @@ const EMPTY_SOLVER_RESULT = {
 
 async function buildNoSchedulableTasksMessage(args: {
   deferredHours: number;
-  priorHours: number;
+  coveredHours: number;
   naveIds: string[];
 }): Promise<string> {
   if (args.deferredHours > 0) {
     return `Hay ${args.deferredHours.toFixed(1)}h pendientes que no pueden empezar en esta semana (tiempos de secado o cadena de procesos). Planifica una semana posterior o revisa el orden de las tareas.`;
   }
-  if (args.priorHours > UNSCHEDULED_FAIL_THRESHOLD_HOURS) {
-    return "No quedan horas por planificar en esta semana: el trabajo ya está cubierto en borradores de semanas anteriores. Revisa esas semanas en el calendario o deshaz/regenera desde la semana donde empezó el planning.";
+  if (args.coveredHours > UNSCHEDULED_FAIL_THRESHOLD_HOURS) {
+    return "No quedan horas por planificar en esta semana: el trabajo ya está cubierto en otras semanas. Revisa esas semanas en el calendario o deshaz/regenera desde la semana donde empezó el planning.";
   }
 
   const blockedByApproval = await prisma.task.count({
@@ -244,237 +127,34 @@ async function buildNoSchedulableTasksMessage(args: {
 export async function generatePlanning(
   args: GeneratePlanningArgs,
 ): Promise<GeneratedPlanning> {
-  const replaceDraft = args.replaceDraft ?? true;
   const weekStart = getMondayOf(args.weekStart);
-  const horizonDays = await planningHorizonDays(weekStart, [args.naveId]);
-  const weekEnd = new Date(weekStart.getTime() + (horizonDays - 1) * DAY_MS);
-  const { year, week } = isoWeek(weekStart);
-  log.info({ naveId: args.naveId, year, week, horizonDays }, "generate planning start");
-
-  const existing = await prisma.planning.findUnique({
-    where: {
-      naveId_year_week: { naveId: args.naveId, year, week },
-    },
+  const naveIds = [args.naveId];
+  const scope = await loadReplanScope({
+    naveIds,
+    weekStart,
+    horizonDays: await planningHorizonDays(weekStart, naveIds),
+    planFrom: args.planFrom,
+    planFromAt: args.planFromAt,
+    now: args.now,
   });
-
-  if (existing && existing.status === PlanningStatus.PUBLISHED && !replaceDraft) {
-    throw new Error(
-      "El planning de esta semana está publicado. Usa «Deshacer» para eliminarlo o regenera desde el panel.",
-    );
-  }
-
-  const previousAssignments = existing
-    ? await prisma.planningAssignment.findMany({
-      where: { planningId: existing.id },
-    })
-    : [];
-
-  const overrideAssignments = filterOverrideAssignments(previousAssignments);
-
-  const planFromAt = args.planFromAt ?? new Date();
-
-  const priorWeekAssignments = await getPriorPlanningAssignments({
-    naveId: args.naveId,
-    beforeWeekStart: weekStart,
-    includeDraftPriorWeeks: true,
-  });
-
   await assertNaveSchedulableTasksHaveOpenWorkOrder({
     naveId: args.naveId,
-    weekStart,
-    planFromAt,
-    priorWeekAssignments,
+    coveredHoursByTask: scope.coveredHoursByTask,
+    now: scope.now,
   });
-
-  const engineInput = await loadSolverInput({
-    naveIds: [args.naveId],
+  const result = await generateGlobalPlanning({
     weekStart,
-    weekEnd,
+    replaceDraft: args.replaceDraft,
     planFrom: args.planFrom,
-    planFromAt,
-    previousAssignments,
-    priorWeekAssignments,
+    planFromAt: args.planFromAt,
+    scope,
+    naves: [{ id: args.naveId, codigo: "" }],
   });
-
-  if (engineInput.firstSchedulableDayIndex >= horizonDays) {
-    throw new Error(
-      "«Planificar desde» no deja ningún día laborable en la semana del calendario. Elige una fecha anterior o navega a otra semana.",
-    );
-  }
-
-  const deferredHours = (engineInput.deferredTasks ?? []).reduce(
-    (a, t) => a + t.hours,
-    0,
-  );
-
-  const schedulableAdHocCount = await countSchedulableAdHocTasksForNaves(
-    [args.naveId],
-    weekStart,
-  );
-
-  if (engineInput.tasks.length === 0 && schedulableAdHocCount === 0) {
-    const priorHours = priorWeekAssignments.reduce((a, x) => a + x.hours, 0);
-    throw new Error(
-      await buildNoSchedulableTasksMessage({
-        deferredHours,
-        priorHours,
-        naveIds: [args.naveId],
-      }),
-    );
-  }
-
-  const solveStarted = Date.now();
-  let result;
-  try {
-    result =
-      engineInput.tasks.length === 0
-        ? EMPTY_SOLVER_RESULT
-        : await runPlanningEngine(engineInput);
-  } catch (err) {
-    if (err instanceof SolverInfeasibleError) {
-      throw await planningErrorFromSolverInfeasible(err);
-    }
-    throw err;
-  }
-  log.info(
-    {
-      naveId: args.naveId,
-      year,
-      week,
-      taskCount: engineInput.tasks.length,
-      schedulableAdHocCount,
-      solveMs: Date.now() - solveStarted,
-      assignments: result.assignments.length,
-    },
-    "planning solver done",
-  );
-
-  const solverTaskLimitById = buildTaskWorkerLimitMap(engineInput.tasks);
-  const workerConflicts = findTasksWithMultipleWorkers(result.assignments).filter(
-    (c) => c.personIds.length > (solverTaskLimitById.get(c.taskId) ?? 1),
-  );
-  if (workerConflicts.length > 0) {
-    log.error(
-      { naveId: args.naveId, year, week, conflicts: workerConflicts },
-      "planning rejected: task assigned to more workers than allowed",
-    );
-  }
-
-  const { mergedAssignments, adHocTaskIds, overrideSlices, adHocUnplaced } =
-    await mergeSolverWithOverridesAndAdHoc({
-      naveId: args.naveId,
-      weekStart,
-      firstSchedulableDayIndex: engineInput.firstSchedulableDayIndex,
-      overrideAssignments,
-      solverAssignments: result.assignments,
-      tasks: engineInput.tasks,
-    });
-
-  const workOrderIdByTaskId = buildWorkOrderIdByTaskId(
-    engineInput.tasks.map((t) => ({ id: t.id, workOrderId: t.workOrderId })),
-  );
-  const limitByTaskId = buildTaskWorkerLimitMap(engineInput.tasks, overrideSlices);
-  assertSingleWorkerPerWorkOrder(
-    mergedAssignments,
-    workOrderIdByTaskId,
-    engineInput.workOrderNumberById,
-    { limitByWorkOrderId: buildWorkOrderWorkerLimitMap(limitByTaskId, workOrderIdByTaskId) },
-  );
-
-  const totalUnplaced = result.unscheduledHours + deferredHours;
-  if (
-    mergedAssignments.length === 0 &&
-    totalUnplaced > UNSCHEDULED_FAIL_THRESHOLD_HOURS
-  ) {
-    throw await buildUnscheduledPlanningFailure({
-      totalUnplaced,
-      deferredHours,
-      warnings: result.warnings,
-      firstSchedulableDayIndex: engineInput.firstSchedulableDayIndex,
-    });
-  }
-
-  const planning = await prisma.$transaction(
-    async (tx) => {
-      if (existing) {
-        await tx.planningAssignment.deleteMany({ where: { planningId: existing.id } });
-      }
-
-      const upserted = existing
-        ? await tx.planning.update({
-          where: { id: existing.id },
-          data: {
-            status: PlanningStatus.DRAFT,
-            weekStart,
-            weekEnd,
-            publishedAt: null,
-          },
-        })
-        : await tx.planning.create({
-          data: {
-            naveId: args.naveId,
-            year,
-            week,
-            weekStart,
-            weekEnd,
-          },
-        });
-
-      if (mergedAssignments.length > 0) {
-        await tx.planningAssignment.createMany({
-          data: mergedAssignments.map((a) => ({
-            planningId: upserted.id,
-            taskId: a.taskId,
-            personId: a.personId,
-            date: a.date,
-            startSlot: a.startSlot,
-            endSlot: a.endSlot,
-            hours: a.hours,
-            process: a.process,
-            isAfternoon: a.isAfternoon,
-            isOverride:
-              overrideSlices.some((override) => override.taskId === a.taskId) ||
-              adHocTaskIds.has(a.taskId),
-          })),
-        });
-      }
-
-      return upserted;
-    },
-    { timeout: PLANNING_WRITE_TX_MS },
-  );
-
-  log.info(
-    {
-      planningId: planning.id,
-      assignments: mergedAssignments.length,
-      warnings: result.warnings.length,
-    },
-    "generate planning done",
-  );
-
-  const rawWarnings = [
-    ...(engineInput.deferredTasks ?? []).map((t) => ({
-      taskId: t.taskId,
-      reason: `${t.hours.toFixed(1)}h aplazadas (no caben en esta semana por secado o cadena de procesos)`,
-    })),
-    ...adHocUnplacedWarnings(adHocUnplaced),
-    ...result.warnings.map((w) => ({
-      taskId: w.taskId,
-      reason: w.reason,
-    })),
-  ];
-
-  const warnings = [
-    ...(await formatPlanningWarningMessages(rawWarnings)),
-    ...(await applyStoredWorkOrderExecutors([planning.id])),
-  ];
-
   return {
-    planningId: planning.id,
-    warnings,
-    unscheduledHours: result.unscheduledHours + deferredHours + adHocUnplaced.reduce((a, u) => a + u.hours, 0),
-    assignmentsCount: mergedAssignments.length,
+    planningId: result.planningIds[0]!,
+    warnings: result.warnings,
+    unscheduledHours: result.unscheduledHours,
+    assignmentsCount: result.assignmentsCount,
   };
 }
 
@@ -485,6 +165,7 @@ export async function generateGlobalPlanning(args: {
   planFromAt?: Date;
   /** Horizonte multisemana: los borradores posteriores no cuentan y se borran al guardar esta semana. */
   clearFutureDrafts?: boolean;
+  scope: ReplanScope;
   naves: Array<{ id: string; codigo: string }>;
 }): Promise<GenerateGlobalPlanningResult> {
   const replaceDraft = args.replaceDraft ?? true;
@@ -493,7 +174,7 @@ export async function generateGlobalPlanning(args: {
   const naveIds = args.naves.map((nave) => nave.id);
   const horizonDays = await planningHorizonDays(weekStart, naveIds);
   const weekEnd = new Date(weekStart.getTime() + (horizonDays - 1) * DAY_MS);
-  const planFromAt = args.planFromAt ?? new Date();
+  const { scope } = args;
 
   log.info({ naveIds, year, week, horizonDays }, "generate global planning start");
 
@@ -510,28 +191,13 @@ export async function generateGlobalPlanning(args: {
     }
   }
 
-  const previousAssignments = existingPlannings.length
-    ? await prisma.planningAssignment.findMany({
-      where: { planningId: { in: existingPlannings.map((row) => row.id) } },
-    })
-    : [];
-
-  const overrideAssignments = filterOverrideAssignments(previousAssignments);
-
-  const priorWeekAssignments = await getPriorPlanningAssignmentsForNaves({
-    naveIds,
-    beforeWeekStart: weekStart,
-    includeDraftPriorWeeks: true,
-  });
-
   const engineInput = await loadSolverInput({
     naveIds,
     weekStart,
     weekEnd,
     planFrom: args.planFrom,
-    planFromAt,
-    previousAssignments,
-    priorWeekAssignments,
+    planFromAt: args.planFromAt,
+    scope,
   });
 
   if (engineInput.firstSchedulableDayIndex >= horizonDays) {
@@ -540,23 +206,31 @@ export async function generateGlobalPlanning(args: {
     );
   }
 
-  const deferredHours = (engineInput.deferredTasks ?? []).reduce(
-    (a, task) => a + task.hours,
-    0,
-  );
+  const deferredHours = [
+    ...(engineInput.deferredTasks ?? []),
+    ...engineInput.blockedTasks,
+  ].reduce((a, task) => a + task.hours, 0);
 
   const schedulableAdHocCount = await countSchedulableAdHocTasksForNaves(
     naveIds,
     weekStart,
     args.clearFutureDrafts,
+    scope.now,
   );
 
-  if (engineInput.tasks.length === 0 && schedulableAdHocCount === 0) {
-    const priorHours = priorWeekAssignments.reduce((a, x) => a + x.hours, 0);
+  // Sin nada que colocar: es un error salvo que la semana ya tenga trabajo por delante que se
+  // conserva o que lo pendiente espere a un responsable (eso es un aviso).
+  const keepsUpcomingWork = scope.kept.some((r) => r.date.getTime() >= scope.today.getTime());
+  if (
+    engineInput.tasks.length === 0 &&
+    schedulableAdHocCount === 0 &&
+    !keepsUpcomingWork &&
+    engineInput.blockedTasks.length === 0
+  ) {
     throw new Error(
       await buildNoSchedulableTasksMessage({
         deferredHours,
-        priorHours,
+        coveredHours: [...scope.coveredHoursByTask.values()].reduce((a, h) => a + h, 0),
         naveIds,
       }),
     );
@@ -589,42 +263,35 @@ export async function generateGlobalPlanning(args: {
     "global planning solver done",
   );
 
-  const globalSolverTaskLimitById = buildTaskWorkerLimitMap(engineInput.tasks);
-  const workerConflicts = findTasksWithMultipleWorkers(result.assignments).filter(
-    (c) => c.personIds.length > (globalSolverTaskLimitById.get(c.taskId) ?? 1),
-  );
-  if (workerConflicts.length > 0) {
-    log.error(
-      { naveIds, year, week, conflicts: workerConflicts },
-      "global planning rejected: task assigned to more workers than allowed",
-    );
-  }
-
-  const { mergedAssignments, adHocTaskIds, overrideSlices, adHocUnplaced } =
-    await mergeSolverWithOverridesAndAdHoc({
-      naveIds,
-      weekStart,
-      firstSchedulableDayIndex: engineInput.firstSchedulableDayIndex,
-      overrideAssignments,
-      solverAssignments: result.assignments,
-      tasks: engineInput.tasks,
-      ignoreFutureDrafts: args.clearFutureDrafts,
-    });
-
-  const workOrderIdByTaskId = buildWorkOrderIdByTaskId(
-    engineInput.tasks.map((task) => ({ id: task.id, workOrderId: task.workOrderId })),
-  );
-  const limitByTaskId = buildTaskWorkerLimitMap(engineInput.tasks, overrideSlices);
+  // Solo se valida lo nuevo: lo que se conserva es historia o decisión manual y no se toca.
+  const limitByTaskId = buildTaskWorkerLimitMap(engineInput.tasks);
+  const workOrderIdByTaskId = buildWorkOrderIdByTaskId(engineInput.tasks);
+  assertSingleWorkerPerTask(result.assignments, { limitByTaskId });
   assertSingleWorkerPerWorkOrder(
-    mergedAssignments,
+    result.assignments,
     workOrderIdByTaskId,
     engineInput.workOrderNumberById,
     { limitByWorkOrderId: buildWorkOrderWorkerLimitMap(limitByTaskId, workOrderIdByTaskId) },
   );
 
+  const { slices: adHocSlices, unplaced: adHocUnplaced } =
+    await buildAdHocPlanningAssignmentsForNaves({
+      naveIds,
+      weekStart,
+      firstSchedulableDayIndex: engineInput.firstSchedulableDayIndex,
+      occupied: [...result.assignments, ...scope.kept],
+      alreadyPlannedTaskIds: new Set(),
+      ignoreFutureDrafts: args.clearFutureDrafts,
+      now: scope.now,
+    });
+  const adHocTaskIds = new Set(adHocSlices.map((slice) => slice.taskId));
+  const newAssignments: EngineAssignment[] = [...result.assignments, ...adHocSlices];
+  const assignmentsCount = scope.kept.length + newAssignments.length;
+
   const totalUnplaced = result.unscheduledHours + deferredHours;
   if (
-    mergedAssignments.length === 0 &&
+    assignmentsCount === 0 &&
+    engineInput.blockedTasks.length === 0 &&
     totalUnplaced > UNSCHEDULED_FAIL_THRESHOLD_HOURS
   ) {
     throw await buildUnscheduledPlanningFailure({
@@ -640,7 +307,7 @@ export async function generateGlobalPlanning(args: {
     assignmentsByNaveId.set(naveId, []);
   }
   const adHocNaveIdByTaskId = await loadAdHocNaveIdByTaskId([...adHocTaskIds]);
-  for (const assignment of mergedAssignments) {
+  for (const assignment of newAssignments) {
     const naveId =
       engineInput.naveIdByTaskId.get(assignment.taskId) ??
       adHocNaveIdByTaskId.get(assignment.taskId);
@@ -654,11 +321,6 @@ export async function generateGlobalPlanning(args: {
     assignmentsByNaveId.get(naveId)?.push(assignment);
   }
 
-  const overrideTaskIds = new Set([
-    ...overrideAssignments.map((assignment) => assignment.taskId),
-    ...adHocTaskIds,
-  ]);
-
   const perNave: NavePlanningResult[] = [];
   await prisma.$transaction(
     async (tx) => {
@@ -666,7 +328,11 @@ export async function generateGlobalPlanning(args: {
         await clearFutureDraftPlanningsAll(naveIds, weekStart, tx);
       }
       await tx.planningAssignment.deleteMany({
-        where: { planningId: { in: existingPlannings.map((row) => row.id) } },
+        where: {
+          planningId: { in: existingPlannings.map((row) => row.id) },
+          date: { gte: scope.cut },
+          isOverride: false,
+        },
       });
 
       for (const nave of args.naves) {
@@ -704,7 +370,7 @@ export async function generateGlobalPlanning(args: {
               hours: assignment.hours,
               process: assignment.process,
               isAfternoon: assignment.isAfternoon,
-              isOverride: overrideTaskIds.has(assignment.taskId),
+              isOverride: adHocTaskIds.has(assignment.taskId),
             })),
           });
         }
@@ -727,6 +393,14 @@ export async function generateGlobalPlanning(args: {
       taskId: task.taskId,
       reason: `${task.hours.toFixed(1)}h aplazadas (no caben en esta semana por secado o cadena de procesos)`,
     })),
+    ...engineInput.blockedTasks.map((task) => ({
+      taskId: task.taskId,
+      reason: `${task.hours.toFixed(1)}h sin planificar (espera al responsable elegido a mano de su OT o de un proceso anterior)`,
+    })),
+    ...engineInput.overtakenTaskIds.map((taskId) => ({
+      taskId,
+      reason: "quedan procesos posteriores ya planificados antes de esta semana; regenera antes la semana en curso",
+    })),
     ...adHocUnplacedWarnings(adHocUnplaced),
     ...result.warnings.map((warning) => ({
       taskId: warning.taskId,
@@ -735,13 +409,17 @@ export async function generateGlobalPlanning(args: {
   ];
   const warnings = [
     ...(await formatPlanningWarningMessages(rawWarnings)),
-    ...(await applyStoredWorkOrderExecutors(perNave.map((row) => row.planningId))),
+    ...engineInput.ownerWarnings,
+    ...(await applyStoredWorkOrderExecutors(
+      perNave.map((row) => row.planningId),
+      new Date(Math.max(scope.cut.getTime(), scope.today.getTime())),
+    )),
   ];
 
   log.info(
     {
       planningIds: perNave.map((row) => row.planningId),
-      assignments: mergedAssignments.length,
+      assignments: assignmentsCount,
       warnings: warnings.length,
     },
     "generate global planning done",
@@ -751,7 +429,7 @@ export async function generateGlobalPlanning(args: {
     perNave,
     warnings,
     unscheduledHours: result.unscheduledHours + deferredHours + adHocUnplaced.reduce((a, u) => a + u.hours, 0),
-    assignmentsCount: mergedAssignments.length,
+    assignmentsCount,
     planningIds: perNave.map((row) => row.planningId),
   };
 }

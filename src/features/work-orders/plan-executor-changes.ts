@@ -3,21 +3,23 @@ import { madridDateIso } from "@/features/attendance/madrid-time";
 export interface ExecutorAssignmentRow {
   id: string;
   personId: string;
+  date: Date;
+  startSlot: number;
+  endSlot: number;
 }
 
 export interface ExecutorChangePlan {
   /** Assignment row ids to delete (people dropped from the executor set). */
   rowIdsToDelete: string[];
-  /** Person ids that need brand-new rows, cloned from templateRowIds. */
-  personIdsToAdd: string[];
-  /** Existing row ids to mirror (same date/slot/hours) for each added person. */
-  templateRowIds: string[];
+  /** Brand-new rows: the template row to mirror (same date/slot/hours) and who gets it. */
+  rowsToAdd: Array<{ personId: string; templateRowId: string }>;
 }
 
 /**
  * Diffs a task's current PlanningAssignment rows against a newly chosen
- * executor set: which rows to drop, which people need new (duplicated,
- * not split) rows, and which existing rows to clone as the template.
+ * executor set: which rows to drop and which rows each person is missing
+ * (duplicated, not split) — all of them if they're new to the task, or only
+ * the newly planned ones if they already had part of it.
  *
  * The template always comes from ONE person's rows — preferably someone
  * being kept, otherwise whoever was already there — never a mix of two
@@ -40,13 +42,17 @@ export function planExecutorChanges(
 
   const templatePersonId =
     personIds.find((id) => rowsByPerson.has(id)) ?? [...rowsByPerson.keys()][0];
-  const templateRowIds = templatePersonId
-    ? (rowsByPerson.get(templatePersonId) ?? []).map((r) => r.id)
-    : [];
+  const templateRows = templatePersonId ? rowsByPerson.get(templatePersonId)! : [];
+  const slotKey = (r: ExecutorAssignmentRow) => `${r.date.getTime()}|${r.startSlot}|${r.endSlot}`;
 
-  const personIdsToAdd = personIds.filter((id) => !rowsByPerson.has(id));
+  const rowsToAdd = personIds.flatMap((personId) => {
+    const own = new Set((rowsByPerson.get(personId) ?? []).map(slotKey));
+    return templateRows
+      .filter((r) => !own.has(slotKey(r)))
+      .map((r) => ({ personId, templateRowId: r.id }));
+  });
 
-  return { rowIdsToDelete, personIdsToAdd, templateRowIds };
+  return { rowIdsToDelete, rowsToAdd };
 }
 
 /**

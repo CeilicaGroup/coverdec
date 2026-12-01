@@ -367,19 +367,6 @@ export function buildPriorPlanningWhereForNaves(
   };
 }
 
-export async function getPriorPlanningAssignments(args: {
-  naveId: string;
-  beforeWeekStart: Date;
-  /** Incluye borradores de semanas anteriores (encadenamiento multi-semana). */
-  includeDraftPriorWeeks?: boolean;
-}): Promise<PriorPlanningAssignment[]> {
-  return getPriorPlanningAssignmentsForNaves({
-    naveIds: [args.naveId],
-    beforeWeekStart: args.beforeWeekStart,
-    includeDraftPriorWeeks: args.includeDraftPriorWeeks,
-  });
-}
-
 export async function getPriorPlanningAssignmentsForScope(
   naveScope: string[] | null,
   beforeWeekStart: Date,
@@ -419,57 +406,6 @@ export async function getPriorPlanningAssignmentsForNaves(args: {
   }));
 }
 
-/** Operario de la asignación de planning más reciente por tarea. */
-export function buildOwnerPersonIdByTaskId(
-  assignments: {
-    taskId: string;
-    personId: string;
-    date: Date;
-    endSlot: number;
-  }[],
-): Map<string, string> {
-  const sorted = [...assignments].sort((a, b) => {
-    const dayDiff = a.date.getTime() - b.date.getTime();
-    if (dayDiff !== 0) return dayDiff;
-    return a.endSlot - b.endSlot;
-  });
-  const owner = new Map<string, string>();
-  for (const a of sorted) {
-    owner.set(a.taskId, a.personId);
-  }
-  return owner;
-}
-
-export async function getPriorPlanningOwnerByTaskId(args: {
-  naveId: string;
-  beforeWeekStart: Date;
-  includeDraftPriorWeeks?: boolean;
-}): Promise<Map<string, string>> {
-  return getPriorPlanningOwnerByTaskIdForNaves({
-    naveIds: [args.naveId],
-    beforeWeekStart: args.beforeWeekStart,
-    includeDraftPriorWeeks: args.includeDraftPriorWeeks,
-  });
-}
-
-export async function getPriorPlanningOwnerByTaskIdForNaves(args: {
-  naveIds: string[];
-  beforeWeekStart: Date;
-  includeDraftPriorWeeks?: boolean;
-}): Promise<Map<string, string>> {
-  if (args.naveIds.length === 0) return new Map();
-
-  const rows = await prisma.planningAssignment.findMany({
-    where: buildPriorPlanningWhereForNaves(
-      args.naveIds,
-      args.beforeWeekStart,
-      { includeDraftPriorWeeks: args.includeDraftPriorWeeks },
-    ),
-    select: { taskId: true, personId: true, date: true, endSlot: true },
-  });
-  return buildOwnerPersonIdByTaskId(rows);
-}
-
 export async function getPriorPlanningAssignmentsDetailed(args: {
   naveId: string;
   beforeWeekStart: Date;
@@ -502,18 +438,4 @@ export async function getPriorPlanningAssignmentsDetailed(args: {
       nombre: r.person.user?.name ?? r.person.iniciales,
     },
   }));
-}
-
-export async function sumPriorPlannedHoursByTaskId(args: {
-  naveId: string;
-  beforeWeekStart: Date;
-}): Promise<Map<string, number>> {
-  const rows = await prisma.planningAssignment.groupBy({
-    by: ["taskId"],
-    where: buildPriorPlanningWhere(args.naveId, args.beforeWeekStart),
-    _sum: { hours: true },
-  });
-  return new Map(
-    rows.map((r) => [r.taskId, r._sum.hours ?? 0]),
-  );
 }

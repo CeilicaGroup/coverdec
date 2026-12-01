@@ -1,16 +1,10 @@
 import { prisma } from "@/lib/db";
 import { ProjectApprovalStatus, WorkOrderStatus } from "@/generated/prisma";
-import {
-  buildPriorPlannedHoursByTaskId,
-  getPriorPlanningAssignments,
-  type PriorPlanningAssignment,
-} from "@/features/planning/prior-week-planning";
 import { effectivePendingHours } from "@/features/planning/task-planning-status";
 import {
   computeTaskPlanningTotals,
   loadDoneHoursByTaskIds,
 } from "@/features/time-tracking/task-hours-derived";
-import { getMondayOf } from "@/lib/week";
 import { isWorkOrderExemptTask } from "./task-ot-exemptions";
 
 export interface TaskWorkOrderCheckRow {
@@ -90,11 +84,10 @@ const schedulableTaskSelect = {
 /** Falla antes de cargar el solver si hay tareas con horas pendientes sin OT abierta. */
 export async function assertNaveSchedulableTasksHaveOpenWorkOrder(args: {
   naveId: string;
-  weekStart: Date;
-  planFromAt?: Date;
-  priorWeekAssignments?: PriorPlanningAssignment[];
+  coveredHoursByTask?: Map<string, number>;
+  now?: Date;
 }): Promise<void> {
-  const planFromAt = args.planFromAt ?? new Date();
+  const coveredHoursByTask = args.coveredHoursByTask ?? new Map<string, number>();
   // Mismo filtro de aprobación que load-engine-input: lo no aprobado no se planifica,
   // así que tampoco puede bloquear el planning por no tener OT.
   const tasksRaw = await prisma.task.findMany({
@@ -111,13 +104,10 @@ export async function assertNaveSchedulableTasksHaveOpenWorkOrder(args: {
 
   if (tasksRaw.length === 0) return;
 
-  const priorPlannedHoursByTask = buildPriorPlannedHoursByTaskId(
-    args.priorWeekAssignments ?? [],
-  );
   const doneHoursByTask = await loadDoneHoursByTaskIds(
     prisma,
     tasksRaw.map((task) => task.id),
-    planFromAt,
+    args.now,
   );
 
   const schedulable: TaskWorkOrderCheckRow[] = [];
@@ -126,7 +116,7 @@ export async function assertNaveSchedulableTasksHaveOpenWorkOrder(args: {
     const totals = computeTaskPlanningTotals({
       estimatedHours: task.estimatedHours,
       doneHours: doneHoursByTask.get(task.id) ?? 0,
-      priorPlannedHours: priorPlannedHoursByTask.get(task.id) ?? 0,
+      priorPlannedHours: coveredHoursByTask.get(task.id) ?? 0,
     });
     const pending = effectivePendingHours(
       {
@@ -135,7 +125,7 @@ export async function assertNaveSchedulableTasksHaveOpenWorkOrder(args: {
         pendingToPlanHours: totals.pendingToPlanHours,
         remainingWorkHours: totals.remainingWorkHours,
       },
-      { priorPlannedHours: priorPlannedHoursByTask.get(task.id) ?? 0 },
+      { priorPlannedHours: coveredHoursByTask.get(task.id) ?? 0 },
     );
     if (pending <= 0) continue;
     schedulable.push(task);
@@ -150,23 +140,16 @@ export async function assertNaveSchedulableTasksHaveOpenWorkOrder(args: {
 /** Valida todas las naves antes de generar planning global (evita OT parcial). */
 export async function assertActiveNavesSchedulableTasksHaveOpenWorkOrder(args: {
   naveIds: string[];
-  weekStart: Date;
-  planFromAt?: Date;
+  coveredHoursByTask: Map<string, number>;
+  now?: Date;
 }): Promise<void> {
-  const weekStart = getMondayOf(args.weekStart);
   await Promise.all(
-    args.naveIds.map(async (naveId) => {
-      const priorWeekAssignments = await getPriorPlanningAssignments({
+    args.naveIds.map((naveId) =>
+      assertNaveSchedulableTasksHaveOpenWorkOrder({
         naveId,
-        beforeWeekStart: weekStart,
-        includeDraftPriorWeeks: true,
-      });
-      await assertNaveSchedulableTasksHaveOpenWorkOrder({
-        naveId,
-        weekStart,
-        planFromAt: args.planFromAt,
-        priorWeekAssignments,
-      });
-    }),
+        coveredHoursByTask: args.coveredHoursByTask,
+        now: args.now,
+      }),
+    ),
   );
 }
