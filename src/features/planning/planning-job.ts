@@ -109,7 +109,11 @@ function weekIsoFromDate(d: Date): string {
 }
 
 /** Primera semana desde `weekStart` a la que aún le queda algún día laborable desde hoy. */
-async function firstWeekWithDaysLeft(weekStart: Date, naveIds: string[], today: Date): Promise<Date> {
+export async function firstWeekWithDaysLeft(
+  weekStart: Date,
+  naveIds: string[],
+  today: Date,
+): Promise<Date> {
   let monday = getMondayOf(weekStart);
   for (;;) {
     const lastDay = new Date(
@@ -146,6 +150,9 @@ export async function executePlanningJob(jobId: string): Promise<void> {
     const firstWeek = isMultiWeekMode(horizonMode)
       ? await firstWeekWithDaysLeft(job.weekStart, naveIds, today)
       : getMondayOf(job.weekStart);
+    if (firstWeek.getTime() < getMondayOf(today).getTime()) {
+      throw new Error("Esta semana ya ha pasado. Regenera la semana actual.");
+    }
     const weekStart = weekIsoFromDate(firstWeek);
     // Nada se coloca en el pasado, aunque la fecha elegida sea anterior a hoy.
     const planFromDate = new Date(

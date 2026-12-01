@@ -34,6 +34,7 @@ export interface ExecutorTask {
 export async function loadOpenTasksWithAssignments(
   db: Db,
   workOrderId: string,
+  planningIds?: string[],
 ): Promise<ExecutorTask[]> {
   return db.task.findMany({
     where: { workOrderId, isCompleted: false },
@@ -42,6 +43,7 @@ export async function loadOpenTasksWithAssignments(
       naveId: true,
       process: true,
       assignments: {
+        where: planningIds ? { planningId: { in: planningIds } } : {},
         select: {
           id: true,
           planningId: true,
@@ -184,8 +186,7 @@ export async function applyExecutorsToPlannedTasks(
     }
 
     // Remaining rows (kept people's, usually the solver's, and past days')
-    // must be overrides too: the worker cap counts only override people, and
-    // regenerating the week keeps its future rows only if they are overrides.
+    // must be overrides too: the worker cap counts only override people.
     await tx.planningAssignment.updateMany({
       where: { taskId: task.id, isOverride: false },
       data: { isOverride: true },
@@ -204,8 +205,8 @@ export async function applyExecutorsToPlannedTasks(
 /**
  * Tras generar planning(s): aplica los operarios guardados en las OT cuyas
  * tareas acaban de recibir franjas del solver (no manuales). El responsable ya
- * llega como dueño al solver; aquí se añade el apoyo. Solo desde `from` (lo que
- * se acaba de regenerar): lo anterior no se toca. Lo que no se pueda aplicar no
+ * llega como dueño al solver; aquí se añade el apoyo. Solo lo que se acaba de
+ * regenerar (esos plannings, desde `from`): lo anterior y otras semanas no se tocan. Lo que no se pueda aplicar no
  * tumba el planning: vuelve como aviso.
  */
 export async function applyStoredWorkOrderExecutors(
@@ -241,7 +242,7 @@ export async function applyStoredWorkOrderExecutors(
     const personIds = wo.executors.map((e) => e.personId);
     const responsable = wo.executors[0]!;
     const tasks = keepAssignmentsFromToday(
-      await loadOpenTasksWithAssignments(prisma, wo.id),
+      await loadOpenTasksWithAssignments(prisma, wo.id, planningIds),
       from,
     ).filter((t) => t.assignments.length > 0);
     if (tasks.some((t) => !t.assignments.some((a) => a.personId === responsable.personId))) {
@@ -250,18 +251,8 @@ export async function applyStoredWorkOrderExecutors(
       );
       continue;
     }
-    // Lo manual que se ha conservado de otro operario cubre horas: no se borra, se avisa.
-    const own = tasks.map((t) => ({
-      ...t,
-      assignments: t.assignments.filter((a) => personIds.includes(a.personId)),
-    }));
-    if (own.some((t, i) => t.assignments.length < tasks[i]!.assignments.length)) {
-      warnings.push(
-        `OT ${wo.number}: quedan franjas puestas a mano de otro operario; revisa sus operarios.`,
-      );
-    }
     try {
-      await prisma.$transaction((tx) => applyExecutorsToPlannedTasks(tx, own, personIds));
+      await prisma.$transaction((tx) => applyExecutorsToPlannedTasks(tx, tasks, personIds));
     } catch (err) {
       const message = getErrorMessage(err);
       log.warn({ workOrderId: wo.id, personIds, err: message }, "stored executors not applied");

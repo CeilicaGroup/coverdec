@@ -3,7 +3,7 @@ import { childLogger } from "@/lib/logger";
 import { runPlanningEngine, SolverInfeasibleError } from "./engine";
 import type { PlanFrom } from "@/features/planning/plan-from";
 import { loadSolverInput } from "./load-engine-input";
-import { loadReplanScope, type ReplanScope } from "./replan-scope";
+import { assertWeekUnchanged, loadReplanScope, type ReplanScope } from "./replan-scope";
 import {
   PlanningStatus,
   ProjectApprovalStatus,
@@ -324,15 +324,17 @@ export async function generateGlobalPlanning(args: {
   const perNave: NavePlanningResult[] = [];
   await prisma.$transaction(
     async (tx) => {
+      await assertWeekUnchanged(tx, {
+        naveIds,
+        weekStart,
+        clearFutureDrafts: args.clearFutureDrafts,
+        scope,
+      });
       if (args.clearFutureDrafts) {
         await clearFutureDraftPlanningsAll(naveIds, weekStart, tx);
       }
       await tx.planningAssignment.deleteMany({
-        where: {
-          planningId: { in: existingPlannings.map((row) => row.id) },
-          date: { gte: scope.cut },
-          isOverride: false,
-        },
+        where: { id: { in: scope.replaced.map((row) => row.id) } },
       });
 
       for (const nave of args.naves) {

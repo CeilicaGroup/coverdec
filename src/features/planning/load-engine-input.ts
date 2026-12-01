@@ -433,8 +433,10 @@ export async function loadSolverInput(args: {
         order: task.order,
         process: task.process,
         estimatedHours: task.estimatedHours,
-        pendingToPlanHours:
-          planningTotalsByTaskId.get(task.id)?.pendingToPlanHours ?? 0,
+        // Completada no le queda nada, aunque se ficharan menos horas: hace esperar a la siguiente.
+        pendingToPlanHours: task.isCompleted
+          ? 0
+          : (planningTotalsByTaskId.get(task.id)?.pendingToPlanHours ?? 0),
         remainingWorkHours:
           planningTotalsByTaskId.get(task.id)?.remainingWorkHours ?? 0,
       })),

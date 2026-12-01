@@ -70,11 +70,9 @@ import { GlobalProjectPresetControl } from "./proyectos/project-strategy-control
 import { getPlanningUndoState } from "@/features/planning/planning-undo-state";
 import {
   buildPlannedEndByProjectId,
-  buildPriorPlannedHoursByProjectId,
-  buildPriorPlannedHoursByTaskId,
   getPriorPlanningAssignmentsForScope,
 } from "@/features/planning/prior-week-planning";
-import { loadCoveredHoursByTask } from "@/features/planning/planning-coverage";
+import { coverageOfRows, loadCoveredHoursByTask } from "@/features/planning/planning-coverage";
 import { WeekProgressBar } from "@/components/week-progress-bar";
 import { getPlanningViewModeForContext } from "@/features/planning/planning-view-mode-server";
 import {
@@ -155,25 +153,22 @@ export default async function ResumenPage({
     personIds: people.map((p) => p.id),
   });
 
-  const priorPlannedHoursByTask = buildPriorPlannedHoursByTaskId(priorAssignments);
-  const priorPlannedHoursByProject = buildPriorPlannedHoursByProjectId(
-    projects,
-    priorPlannedHoursByTask,
-  );
   const priorPlannedEndByProject = buildPlannedEndByProjectId(
     projects,
     priorAssignments,
   );
 
-  const coveredHoursByTask = await loadCoveredHoursByTask({
-    where: {
-      planning: {
-        weekStart: { not: getMondayOf(weekStart) },
-        ...(naveScope ? { naveId: { in: naveScope } } : {}),
-      },
-    },
-    extraRows: planning?.assignments,
-  });
+  const naveWhere = naveScope ? { naveId: { in: naveScope } } : {};
+  const monday = getMondayOf(weekStart);
+  const [coveredPrior, coveredWeek, coveredTotal] = await Promise.all([
+    loadCoveredHoursByTask({ where: { planning: { ...naveWhere, weekStart: { lt: monday } } } }),
+    coverageOfRows(planning?.assignments ?? []),
+    loadCoveredHoursByTask({
+      where: { planning: { ...naveWhere, weekStart: { not: monday } } },
+      extraRows: planning?.assignments,
+    }),
+  ]);
+  const coverage = { prior: coveredPrior, week: coveredWeek, total: coveredTotal };
 
   const summary = summarizePlanning(planning);
   const usedByDay = mergeHoursByDay(summary.byDay, crossNaveHours.byDay);
@@ -183,23 +178,11 @@ export default async function ResumenPage({
   );
   const capacity = computeCapacity(days, people, holidayDates, absences);
 
-  const projectSummaryOptions = {
-    priorPlannedHoursByTask,
+  const allProjects = summarizeAllActiveProjects(projects, planning, {
+    coverage,
     priorPlannedEndByProject,
-    coveredHoursByTask,
-  };
-  const allProjects = summarizeAllActiveProjects(
-    projects,
-    planning,
-    priorPlannedHoursByProject,
-    projectSummaryOptions,
-  );
-  const unassignedProjects = summarizeUnassignedProjects(
-    projects,
-    planning,
-    priorPlannedHoursByProject,
-    { coveredHoursByTask },
-  );
+  });
+  const unassignedProjects = summarizeUnassignedProjects(projects, planning, { coverage });
 
   const unassignedHours = unassignedProjects.reduce(
     (acc, p) => acc + p.remainingWorkHours,

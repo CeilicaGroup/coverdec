@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PlanningJobStatus } from "@/generated/prisma";
 import { prisma } from "@/lib/db";
+import { publishPlanningAction, startPlanningJobAction } from "@/features/planning/actions";
 import { countPendingPlanningHoursAll } from "@/features/planning/planning-horizon";
 import { startTimer } from "@/features/time-tracking/actions";
 import { useGreedySolver } from "@/test/integration/fake-solver";
-import { buildWorld, createPlannableLamp, loginAs, unwrap, type World } from "@/test/integration/world";
+import { buildWorld, createPlannableLamp, expectFail, loginAs, unwrap, type World } from "@/test/integration/world";
 import {
   before,
   complete,
@@ -26,6 +27,13 @@ import {
   taskOf,
 } from "@/test/integration/replan";
 
+// `after` necesita una petición real de Next: aquí se guarda el trabajo y se lanza a mano.
+const { afterJobs } = vi.hoisted(() => ({ afterJobs: [] as Array<() => Promise<void>> }));
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: (job: () => Promise<void>) => void afterJobs.push(job),
+}));
+
 const WEDNESDAY = day(S, 2);
 const FRIDAY = day(S, 4);
 
@@ -35,6 +43,7 @@ let lamp: Awaited<ReturnType<typeof createPlannableLamp>>;
 let requests: ReturnType<typeof useGreedySolver>;
 
 beforeEach(async () => {
+  afterJobs.length = 0;
   requests = useGreedySolver();
   world = await buildWorld();
   lamp = await createPlannableLamp(world, { surfaceM2: 4 });
@@ -205,6 +214,58 @@ describe("el job no coloca en el pasado", () => {
     await generate(S, { mode: { kind: "ALL_PROJECTS" }, planFromDate: iso(S) });
     expect(inWeek(await rowsOf(), S)).toEqual([]);
     expect(hours(inWeek(await rowsOf(cnc()), NEXT))).toBe(3);
+  });
+});
+
+describe("semana ya pasada", () => {
+  it("regenerarla dice que ya ha pasado", async () => {
+    await planPreviousWeek();
+    const history = await rowsOf();
+    setClock(WEDNESDAY);
+    const job = await runJob(PREV, { planFromDate: iso(PREV) });
+    expect(job.status).toBe(PlanningJobStatus.FAILED);
+    expect(job.error).toBe("Esta semana ya ha pasado. Regenera la semana actual.");
+    expect(await rowsOf()).toEqual(history);
+  });
+
+  it("varias semanas desde una pasada: lo publicado de la actual no lo impide; lo de después, sí", async () => {
+    await planPreviousWeek();
+    setClock(WEDNESDAY);
+    await generate(S, { planFromDate: iso(WEDNESDAY) });
+    await loginAs(world.users.admin.email);
+    unwrap(await publishPlanningAction({ weekStart: iso(S) }));
+    const start = () =>
+      startPlanningJobAction({ weekStart: iso(PREV), horizonMode: { kind: "MONTH" }, planFromDate: iso(PREV) });
+
+    const { jobId } = unwrap(await start());
+    await afterJobs[0]!();
+    expect(await prisma.planningJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({
+      status: PlanningJobStatus.COMPLETED,
+      error: null,
+    });
+
+    useGreedySolver((r) => ({ ...r, assignments: r.assignments.filter((a) => a.process === "CNC") }));
+    await generate(S, { planFromDate: iso(WEDNESDAY) });
+    useGreedySolver();
+    await generate(NEXT);
+    await loginAs(world.users.admin.email);
+    unwrap(await publishPlanningAction({ weekStart: iso(NEXT) }));
+    expect(expectFail(await start())).toMatch(/publicados en semanas posteriores/);
+  });
+});
+
+describe("secado", () => {
+  it("una tarea completada la semana pasada sigue haciendo esperar a la siguiente", async () => {
+    await prisma.processDefinition.update({ where: { code: "CNC" }, data: { waitHours: 120 } });
+    setClock(day(PREV, 4), 6);
+    useGreedySolver((r) => ({ ...r, assignments: r.assignments.filter((a) => a.process === "CNC") }));
+    await generate(PREV, { planFromDate: iso(day(PREV, 4)) }); // viernes 0-3
+    await complete(world.users.ana.email, cnc());
+    setClock(S, 6);
+    const asked = useGreedySolver();
+    await generate(S, { planFromDate: iso(S) });
+    // Viernes 11:00 + 120 h = miércoles 11:00.
+    expect(asked[0]!.tasks.find((t) => t.process === "ENSAMBLAJE")!.minWeekQuarter).toBe(2 * 96 + 44);
   });
 });
 

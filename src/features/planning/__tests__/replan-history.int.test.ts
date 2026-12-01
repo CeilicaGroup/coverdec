@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PlanningStatus, ProjectKind } from "@/generated/prisma";
+import { PlanningJobStatus, PlanningStatus, ProjectKind } from "@/generated/prisma";
 import { prisma } from "@/lib/db";
 import { createAdHocTask } from "@/features/ad-hoc/actions";
 import { IMPREVISTAS_POOL_PROJECT_CODE } from "@/features/ad-hoc/imprevistas-pool";
@@ -20,10 +20,12 @@ import {
   iso,
   lampsInSameWorkOrders,
   logHours,
+  NEXT,
   ofTask,
   people,
   PREV,
   rowsOf,
+  runJob,
   S,
   setClock,
   taskOf,
@@ -79,6 +81,19 @@ async function publish(week: Date) {
   expect(plannings.map((p) => p.status)).toEqual([PlanningStatus.PUBLISHED, PlanningStatus.PUBLISHED]);
 }
 
+/** Dato de producción creado por la migración 20260704120001 (el TRUNCATE lo borra). */
+async function adHocPool() {
+  await prisma.project.create({
+    data: {
+      code: IMPREVISTAS_POOL_PROJECT_CODE,
+      name: "Pool de imprevistas",
+      isBillable: false,
+      isActive: true,
+      kind: ProjectKind.IMPREVISTAS,
+    },
+  });
+}
+
 const slots = (rows: Awaited<ReturnType<typeof rowsOf>>, personId: string) =>
   rows.filter((r) => r.personId === personId).map((r) => `${iso(r.date)} ${r.startSlot}-${r.endSlot}`);
 
@@ -107,12 +122,13 @@ describe("regenerar solo borra lo que se regenera", () => {
   });
 
   it("si solo queda lo manual conservado no es un error", async () => {
-    const [lamp] = await assemblyOnly(["Hotel A"], 4);
+    await assemblyOnly(["Hotel A"], 4);
     setClock(MONDAY, 6);
     await generate(S, { planFromDate: iso(MONDAY) });
-    await choose(lamp!, [bea]);
+    // Override que no viene de la elección de operarios de una OT: es manual de verdad.
+    await prisma.planningAssignment.updateMany({ data: { isOverride: true } });
     const initial = await rowsOf();
-    expect(people(initial)).toEqual([bea]);
+    expect(people(initial)).toEqual([ana]);
     await generate(S, { planFromDate: iso(MONDAY) });
     expect(await rowsOf()).toEqual(initial);
     await publish(S);
@@ -219,7 +235,9 @@ describe("OT de dos operarios", () => {
     await complete(world.users.ana.email, ens(a!).id);
 
     await generate(S, { planFromDate: iso(MONDAY) });
-    expect(ofTask(await rowsOf(), ens(b!).id)).toEqual(ofTask(initial, ens(b!).id));
+    const pending = ofTask(await rowsOf(), ens(b!).id);
+    expect(slots(pending, ana)).toEqual(slots(pending, bea));
+    expect(hours(pending)).toBe(4);
     await publish(S);
   });
 
@@ -244,7 +262,7 @@ describe("OT de dos operarios", () => {
     await publish(S);
   });
 
-  it("a medias: conserva lo manual de hoy y completa con los dos lo que falta, sin solapes", async () => {
+  it("a medias: lo pasado queda y lo que falta se coloca con los dos, sin horas de más ni de menos", async () => {
     const [lamp] = await assemblyOnly(["Hotel A"], 20); // 20 h: lunes 8, martes 8, miércoles 4
     await choose(lamp!, [ana, bea]);
     setClock(MONDAY, 6);
@@ -253,20 +271,36 @@ describe("OT de dos operarios", () => {
     expect(from(initial, WEDNESDAY)).toHaveLength(2);
 
     setClock(WEDNESDAY, 6);
-    const job = await generate(S, { planFromDate: iso(WEDNESDAY) });
-    expect(job.warnings.filter((w) => w.startsWith("OT "))).toEqual([]);
-    const rows = await rowsOf();
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    for (const r of initial) expect(byId.get(r.id)).toEqual(r);
-    const pending = from(rows, WEDNESDAY);
-    expect(slots(pending, ana)).toEqual(slots(pending, bea));
-    expect(hours(pending)).toBe(40);
-    expectNoOverlaps(rows);
-
-    // Repetirlo no cambia nada: todo lo de hoy en adelante es ya manual.
-    await generate(S, { planFromDate: iso(WEDNESDAY) });
-    expect(await rowsOf()).toEqual(rows);
+    for (const pass of [1, 2]) {
+      const job = await generate(S, { planFromDate: iso(WEDNESDAY) });
+      expect(job.warnings.filter((w) => w.startsWith("OT "))).toEqual([]);
+      const rows = await rowsOf();
+      expect(before(rows, WEDNESDAY)).toEqual(before(initial, WEDNESDAY));
+      const pending = from(rows, WEDNESDAY);
+      expect(slots(pending, ana), `pasada ${pass}`).toEqual(slots(pending, bea));
+      expect(hours(pending), `pasada ${pass}`).toBe(40);
+      expectNoOverlaps(rows);
+    }
     await publish(S);
+  });
+
+  it("publicada y con el responsable ausente de miércoles a viernes: al regenerar nadie queda en días de ausencia", async () => {
+    const [lamp] = await assemblyOnly(["Hotel A"], 20);
+    await choose(lamp!, [ana, bea]);
+    setClock(MONDAY, 6);
+    await generate(S, { planFromDate: iso(MONDAY) });
+    await publish(S);
+    setClock(TUESDAY, 6);
+    await absent(ana, WEDNESDAY, FRIDAY);
+    await generate(S, { planFromDate: iso(TUESDAY) });
+    const tuesday = from(await rowsOf(), TUESDAY);
+    expect(people(tuesday)).toEqual([ana, bea].sort());
+    expect(from(tuesday, WEDNESDAY)).toEqual([]);
+
+    setClock(WEDNESDAY, 6);
+    const job = await generate(S, { planFromDate: iso(WEDNESDAY) });
+    expect(from(await rowsOf(), WEDNESDAY)).toEqual([]);
+    expect(job.warnings.join(" / ")).toMatch(/OT .*ANA \(elegido a mano\) no está disponible/);
   });
 });
 
@@ -306,8 +340,8 @@ describe("cambio de persona a mitad de semana", () => {
   });
 });
 
-describe("lo manual se conserva aunque cambie el elegido", () => {
-  it("regenerar no borra las franjas manuales del anterior y avisa de que siguen ahí", async () => {
+describe("cambiar a un operario ocupado", () => {
+  it("queda pendiente y se aplica al regenerar, sin dejar franjas del anterior ni perder horas", async () => {
     const [lamp] = await assemblyOnly(["Hotel A"], 20);
     setClock(MONDAY, 6);
     await generate(S, { planFromDate: iso(MONDAY) });
@@ -318,24 +352,137 @@ describe("lo manual se conserva aunque cambie el elegido", () => {
 
     const job = await generate(S, { planFromDate: iso(WEDNESDAY) });
     const pending = from(await rowsOf(), WEDNESDAY);
-    expect(slots(pending, ana)).toEqual([`${iso(WEDNESDAY)} 0-4`]);
-    expect(hours(pending)).toBe(20);
-    expect(job.warnings.join(" / ")).toMatch(/OT .*franjas puestas a mano de otro operario/);
+    expect(people(pending)).toEqual([bea]);
+    expect(from(pending, day(S, 3))).toEqual(pending); // el miércoles está ausente
+    expect(hours(pending) + job.totalUnscheduledHours).toBe(20);
+    expect(people(before(await rowsOf(), WEDNESDAY))).toEqual([ana]);
     await publish(S);
+  });
+
+  it("lo que ya está en otra semana no se toca al regenerar esta ni impide aplicar el apoyo", async () => {
+    const [a, b] = await assemblyOnly(["Hotel A", "Hotel B"], 4);
+    setClock(MONDAY, 6);
+    useGreedySolver((r) => ({ ...r, assignments: r.assignments.filter((x) => x.taskId === ens(b!).id) }));
+    await generate(NEXT);
+    useGreedySolver();
+    const next = await rowsOf();
+    expect(people(next)).toEqual([ana]);
+    await absent(bea, NEXT, day(NEXT, 4));
+    expect((await choose(a!, [ana, bea])).pending).toBe(true);
+
+    await generate(S, { planFromDate: iso(MONDAY) });
+    const rows = await rowsOf();
+    expect(inWeek(rows, NEXT).map((r) => r.id)).toEqual(next.map((r) => r.id));
+    const current = inWeek(rows, S);
+    expect(ofTask(current, ens(a!).id)).toEqual(current);
+    expect(slots(current, ana)).toEqual(slots(current, bea));
+    expect(hours(current)).toBe(8);
+  });
+});
+
+describe("chapas con operarios elegidos", () => {
+  it("el planning acaba con los dos elegidos, no con tres", async () => {
+    await prisma.elementTypeProcess.updateMany({ where: { process: "ENSAMBLAJE" }, data: { requiredWorkers: 2 } });
+    const dani = await prisma.person.create({
+      data: {
+        iniciales: "AAD",
+        alias: "AAD",
+        color: "#000000",
+        personNaves: { create: { naveId: world.naves.n1.id } },
+        specialties: { create: { process: "ENSAMBLAJE", isPrimary: true } },
+      },
+    });
+    const [lamp] = await assemblyOnly(["Hotel A"], 4);
+    await choose(lamp!, [ana, bea]);
+    setClock(MONDAY, 6);
+    for (let pass = 0; pass < 2; pass += 1) {
+      await generate(S, { planFromDate: iso(MONDAY) });
+      const rows = await rowsOf();
+      expect(people(rows)).toEqual([ana, bea].sort());
+      expect(people(rows)).not.toContain(dani.id);
+      expect(hours(rows)).toBe(8);
+    }
+    await publish(S);
+  });
+});
+
+describe("si el planning cambia mientras se calcula, no se guarda nada", () => {
+  const CHANGED = /El planning ha cambiado mientras se calculaba\. Vuelve a generarlo\./;
+
+  it.each([
+    [
+      "alguien elige operarios",
+      async (lamp: Lamps[number]) => {
+        await choose(lamp, [bea]);
+      },
+    ],
+    [
+      "alguien publica el borrador",
+      async () => {
+        await publish(S);
+      },
+    ],
+    [
+      "entra una imprevista en el borrador",
+      async (lamp: Lamps[number]) => {
+        await loginAs(world.users.jefe.email);
+        unwrap(
+          await createAdHocTask({
+            projectId: lamp.projectId,
+            personIds: [ana],
+            estimatedHours: 2,
+            notes: "Rehacer embalaje",
+            internalNotes: "Golpe en transporte",
+          }),
+        );
+      },
+    ],
+  ])("si %s", async (_name, change) => {
+    await adHocPool();
+    const [lamp] = await assemblyOnly(["Hotel A"], 4);
+    setClock(MONDAY, 6);
+    await generate(S, { planFromDate: iso(MONDAY) });
+    const state = async () => ({
+      plannings: await prisma.planning.findMany({ orderBy: { id: "asc" } }),
+      rows: await rowsOf(),
+    });
+
+    let changed: Awaited<ReturnType<typeof state>> | undefined;
+    useGreedySolver(async (response) => {
+      await change(lamp!);
+      changed = await state();
+      return response;
+    });
+    const job = await runJob(S, { planFromDate: iso(MONDAY) });
+    expect(job.status).toBe(PlanningJobStatus.FAILED);
+    expect(job.error).toMatch(CHANGED);
+    expect(await state()).toEqual(changed);
+
+    useGreedySolver();
+    await generate(S, { planFromDate: iso(MONDAY) });
+    expect(hours(await rowsOf(ens(lamp!).id))).toBe(4);
+    expectNoOverlaps(await rowsOf());
+  });
+
+  it("también si se publica un borrador posterior que se iba a borrar", async () => {
+    const [lamp] = await assemblyOnly(["Hotel A"], 4);
+    setClock(MONDAY, 6);
+    await generate(NEXT);
+    const next = await rowsOf();
+    useGreedySolver(async (response) => {
+      await publish(NEXT);
+      return response;
+    });
+    const job = await runJob(S, { mode: { kind: "MONTH" }, planFromDate: iso(MONDAY) });
+    expect(job.error).toMatch(CHANGED);
+    expect(await rowsOf()).toEqual(next);
+    expect(hours(await rowsOf(ens(lamp!).id))).toBe(4);
   });
 });
 
 describe("imprevistas", () => {
   it("la del lunes sin hacer se replanifica al regenerar el miércoles, sin tocar la del lunes ni repetirla", async () => {
-    await prisma.project.create({
-      data: {
-        code: IMPREVISTAS_POOL_PROJECT_CODE,
-        name: "Pool de imprevistas",
-        isBillable: false,
-        isActive: true,
-        kind: ProjectKind.IMPREVISTAS,
-      },
-    });
+    await adHocPool();
     const [lamp] = await assemblyOnly(["Hotel A"]);
     setClock(MONDAY, 6);
     await loginAs(world.users.jefe.email);
@@ -364,11 +511,11 @@ describe("imprevistas", () => {
 });
 
 describe("con el solver real", () => {
-  it("hoy con 3 h fichadas y dos franjas manuales ya pasadas de hoy: hay solución y no solapa", async () => {
+  it("hoy con 3 h fichadas y dos franjas manuales de hoy: hay solución y no solapa", async () => {
     const [a, b] = await assemblyOnly(["Hotel A", "Hotel B"]);
-    await choose(a!, [ana, bea]);
     setClock(WEDNESDAY, 6);
-    await generate(S, { planFromDate: iso(WEDNESDAY) }); // miércoles 0-2 y 2-4, los dos
+    await generate(S, { planFromDate: iso(WEDNESDAY) }); // miércoles 0-2 y 2-4, Ana
+    await prisma.planningAssignment.updateMany({ data: { isOverride: true } });
     const initial = await rowsOf();
     expect(slots(initial, ana)).toEqual([`${iso(WEDNESDAY)} 0-2`, `${iso(WEDNESDAY)} 2-4`]);
     setClock(WEDNESDAY, 11);

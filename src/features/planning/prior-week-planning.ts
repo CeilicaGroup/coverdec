@@ -76,21 +76,6 @@ export function mergePlannedEndByProject(
   return merged;
 }
 
-export function buildPriorPlannedHoursByProjectId(
-  projects: { id: string; tasks: { id: string }[] }[],
-  priorPlannedHoursByTask: Map<string, number>,
-): Map<string, number> {
-  const byProject = new Map<string, number>();
-  for (const p of projects) {
-    let sum = 0;
-    for (const t of p.tasks) {
-      sum += priorPlannedHoursByTask.get(t.id) ?? 0;
-    }
-    if (sum > 0) byProject.set(p.id, sum);
-  }
-  return byProject;
-}
-
 interface LampTaskRef {
   id: string;
   lampId: string;

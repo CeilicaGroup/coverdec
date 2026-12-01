@@ -430,11 +430,16 @@ describe("elegir ejecutores de una OT planificada", () => {
     expect(after.every((r) => r.isOverride)).toBe(true);
     assertNoPersonOverlap(await prisma.planningAssignment.findMany());
 
-    // Regenerar la semana conserva la elección.
-    await planWeek();
+    // Regenerar vuelve a aplicar la elección (los dos operarios, mismas horas), no conserva las franjas.
+    const regenerated = await planWeek();
+    expect(regenerated.warnings.filter((w) => /OT /.test(w))).toEqual([]);
     const again = await rowsOf([cncTask.id]);
-    expect(slots(again, world.people.ana.id)).toEqual(slots(after, world.people.ana.id));
-    expect(slots(again, world.people.bea.id)).toEqual(slots(after, world.people.ana.id));
+    const hoursOf = (rows: PlanningAssignment[], personId: string) =>
+      rows.filter((r) => r.personId === personId).reduce((sum, r) => sum + r.hours, 0);
+    expect(new Set(again.map((r) => r.personId))).toEqual(new Set([world.people.ana.id, world.people.bea.id]));
+    expect(slots(again, world.people.bea.id)).toEqual(slots(again, world.people.ana.id));
+    expect(hoursOf(again, world.people.ana.id)).toBeCloseTo(hoursOf(after, world.people.ana.id));
+    assertNoPersonOverlap(await prisma.planningAssignment.findMany());
   }, 120_000);
 
   it("si el apoyo guardado está ausente, el planning se genera igual y avisa", async () => {

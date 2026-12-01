@@ -151,14 +151,17 @@ const realFetch = globalThis.fetch;
 
 /** Solver falso en la frontera HTTP. Devuelve lo que se le ha ido pidiendo (una entrada por llamada). */
 export function useGreedySolver(
-  alter: (response: SolverResponse, call: number) => SolverResponse | Response = (r) => r,
+  alter: (
+    response: SolverResponse,
+    call: number,
+  ) => SolverResponse | Response | Promise<SolverResponse | Response> = (r) => r,
 ): SolveRequestPayload[] {
   const requests: SolveRequestPayload[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     if (!String(input).endsWith("/solve")) return realFetch(input, init);
     const payload = JSON.parse(String(init!.body)) as SolveRequestPayload;
     requests.push(payload);
-    const response = alter(greedySolve(payload), requests.length);
+    const response = await alter(greedySolve(payload), requests.length);
     return response instanceof Response ? response : Response.json(response);
   });
   return requests;

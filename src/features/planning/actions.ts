@@ -6,7 +6,7 @@ import { after } from "next/server";
 import { requireDashboardContext, requireRole } from "@/lib/context";
 import type { ActionResult } from "@/lib/action-result";
 import { runServerAction, runServerQuery } from "@/lib/server-action";
-import { getMondayOf } from "@/lib/week";
+import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import { loadActiveNaveIdsOrdered } from "@/features/naves/active-naves";
 import {
   publishAllPlanningsForWeek,
@@ -21,6 +21,7 @@ import { Role } from "@/generated/prisma";
 import {
   startPlanningJob,
   executePlanningJob,
+  firstWeekWithDaysLeft,
   getActivePlanningJob,
   getPlanningJobById,
   type PlanningJobProgress,
@@ -124,8 +125,13 @@ export async function startPlanningJobAction(input: {
       const parsed = startJobSchema.parse(input);
 
       const naveIds = await loadActiveNaveIdsOrdered();
-      const anchor = getMondayOf(new Date(parsed.weekStart));
       if (isMultiWeekMode(parsed.horizonMode)) {
+        // La misma primera semana que usará el job.
+        const anchor = await firstWeekWithDaysLeft(
+          new Date(parsed.weekStart),
+          naveIds,
+          todayPlanningDate(),
+        );
         if (await hasPublishedFuturePlanningsAll(naveIds, anchor)) {
           throw new Error(
             "Hay plannings publicados en semanas posteriores. Deshaz o regenera esas semanas primero.",
