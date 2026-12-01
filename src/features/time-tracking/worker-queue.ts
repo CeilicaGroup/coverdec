@@ -8,7 +8,7 @@ import { getPlanningViewModeForContext } from "@/features/planning/planning-view
 import { productiveTaskSystemKindWhere } from "@/features/planning/productive-task-filter";
 import { rangeLabel } from "@/features/planning/engine/slot-format";
 import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
-import { currentAssigneeIds } from "@/features/time-tracking/current-assignees";
+import { currentAssigneeIds, isPendingFor, requiredSignerIds } from "@/features/time-tracking/current-assignees";
 import { formatShortDate } from "@/lib/format";
 
 const taskSelect = {
@@ -72,7 +72,9 @@ export function plannedSlotLabel(slot: PlannedSlot, withDate = false): string {
  * desde esta semana y lo que cubre como sustituto.
  *
  * Si se replanifica manda la asignación nueva (currentAssigneeIds): si es de otra persona, deja de
- * salirle a la de antes. Retrasada = sin hacer y con la última asignación visible en una semana pasada.
+ * salirle a la de antes. En «firman todos» le sale a quien tiene que firmarla, aunque no tenga franja
+ * (requiredSignerIds), hasta que firma; si ya han firmado todos, vuelve a salirles para cerrarla.
+ * Retrasada = sin hacer y con la última asignación visible en una semana pasada.
  */
 export async function loadWorkerQueue(
   db: PrismaClient,
@@ -90,12 +92,11 @@ export async function loadWorkerQueue(
   const monday = getMondayOf(today);
 
   const naveWhere = naveScope !== null ? { naveId: { in: naveScope } } : {};
-  const visiblePlanning = { ...planningStatusFilter(viewMode), ...naveWhere };
+  const statusWhere = planningStatusFilter(viewMode) ?? {};
+  const visiblePlanning = { ...statusWhere, ...naveWhere };
   const pendingTask = {
     isCompleted: false,
     ...productiveTaskSystemKindWhere(),
-    // Chapas: lo que ya firmé deja mi cola aunque el otro operario aún no lo haya firmado.
-    signoffs: { none: { personId } },
     project: { isActive: true },
     ...naveWhere,
   } satisfies Prisma.TaskWhereInput;
@@ -105,18 +106,40 @@ export async function loadWorkerQueue(
       where: {
         ...pendingTask,
         participants: { none: {} },
-        assignments: { some: { personId, planning: visiblePlanning } },
+        AND: [
+          {
+            OR: [
+              { assignments: { some: { personId, planning: visiblePlanning } } },
+              {
+                signoffAll: true,
+                assignments: { some: { planning: statusWhere } },
+                OR: [
+                  { assignments: { some: { personId, planning: statusWhere } } },
+                  { workOrder: { executors: { some: { personId } } } },
+                ],
+              },
+            ],
+          },
+        ],
       },
       select: {
         ...taskSelect,
+        signoffs: { select: { personId: true } },
+        workOrder: {
+          select: {
+            ...taskSelect.workOrder.select,
+            executors: { select: { personId: true, person: { select: { isActive: true } } } },
+          },
+        },
         assignments: {
-          where: { planning: visiblePlanning },
+          where: { planning: statusWhere },
           select: {
             personId: true,
+            person: { select: { isActive: true } },
             date: true,
             startSlot: true,
             endSlot: true,
-            planning: { select: { weekStart: true } },
+            planning: { select: { weekStart: true, naveId: true } },
           },
           orderBy: [{ date: "asc" }, { startSlot: "asc" }],
         },
@@ -127,30 +150,47 @@ export async function loadWorkerQueue(
         ...pendingTask,
         assignments: { none: { personId, planning: { ...visiblePlanning, weekStart: { gte: monday } } } },
         participants: { some: { personId } },
+        // Lo que ya firmé deja mi cola aunque el otro operario aún no lo haya firmado.
+        signoffs: { none: { personId } },
       },
       select: taskSelect,
     }),
   ]);
 
-  const mine = planned.flatMap(({ assignments, ...task }) => {
-    if (!currentAssigneeIds(assignments, today).has(personId)) return [];
+  const mine = planned.flatMap(({ assignments: allRows, signoffs, workOrder, ...rest }) => {
+    // Como al firmar, en «firman todos» cuentan las filas de cualquier nave.
+    const assignments = rest.signoffAll
+      ? allRows
+      : allRows.filter((a) => naveScope === null || naveScope.includes(a.planning.naveId));
+    const isMine = rest.signoffAll
+      ? isPendingFor(
+          personId,
+          requiredSignerIds(assignments, workOrder?.executors ?? [], today),
+          signoffs.map((s) => s.personId),
+        )
+      : currentAssigneeIds(assignments, today).has(personId) && !signoffs.some((s) => s.personId === personId);
+    if (!isMine) return [];
+    const task = { ...rest, workOrder: workOrder && { number: workOrder.number, status: workOrder.status } };
     const lastWeek = Math.max(...assignments.map((a) => a.planning.weekStart.getTime()));
     const isOverdue = lastWeek < monday.getTime();
     // De una retrasada, las franjas de su última semana; del resto, las de esta semana en adelante.
     const slotsFrom = isOverdue ? lastWeek : monday.getTime();
-    const slots = assignments
-      .filter((a) => a.personId === personId && a.planning.weekStart.getTime() >= slotsFrom)
+    const current = assignments.filter((a) => a.planning.weekStart.getTime() >= slotsFrom);
+    const slots = current
+      .filter((a) => a.personId === personId)
       .map(({ date, startSlot, endSlot }) => ({ date, startSlot, endSlot }));
-    return [{ task, slots, isSubstitute: false, isOverdue }];
+    // Sin franja propia (elegida a mano para firmar), se ordena por la de la tarea.
+    const first = slots[0] ?? current[0];
+    const item = { task, slots, isSubstitute: false, isOverdue };
+    return [{ item, date: first?.date.getTime() ?? 0, startSlot: first?.startSlot ?? 0 }];
   });
   // Por franja, así que las retrasadas quedan siempre delante.
-  mine.sort(
-    (a, b) =>
-      (a.slots[0]?.date.getTime() ?? 0) - (b.slots[0]?.date.getTime() ?? 0) ||
-      (a.slots[0]?.startSlot ?? 0) - (b.slots[0]?.startSlot ?? 0),
-  );
+  mine.sort((a, b) => a.date - b.date || a.startSlot - b.startSlot);
 
-  return [...mine, ...substitute.map((task) => ({ task, slots: [], isSubstitute: true, isOverdue: false }))];
+  return [
+    ...mine.map(({ item }) => item),
+    ...substitute.map((task) => ({ task, slots: [], isSubstitute: true, isOverdue: false })),
+  ];
 }
 
 /** La cola que ve en «Mis horas» quien ha entrado. */

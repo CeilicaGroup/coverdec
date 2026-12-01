@@ -291,12 +291,15 @@ export async function recordAndCompleteGroupedOtTasks(
       }
 
       // Pendientes para quien registra: en tareas de varios operarios (chapas) no cuentan las que
-      // esta persona ya firmó, aunque otra aún no las haya firmado.
+      // esta persona ya firmó, aunque otra aún no las haya firmado. Salvo las que tiene en su cola
+      // porque ya han firmado todos y solo falta cerrarlas.
       const pendingTasks = await tx.task.findMany({
         where: {
           ...(baseTask.workOrderId ? { workOrderId: baseTask.workOrderId } : { id: baseTask.id }),
           isCompleted: false,
-          ...(ctx.personId ? { signoffs: { none: { personId: ctx.personId } } } : {}),
+          ...(ctx.personId
+            ? { OR: [{ signoffs: { none: { personId: ctx.personId } } }, { id: { in: queueIds } }] }
+            : {}),
         },
         select: {
           id: true,

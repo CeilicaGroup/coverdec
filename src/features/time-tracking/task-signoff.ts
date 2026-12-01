@@ -1,16 +1,17 @@
 import { PlanningStatus, type Prisma } from "@/generated/prisma";
 import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
-import { currentAssigneeIds } from "@/features/time-tracking/current-assignees";
+import { requiredSignerIds } from "@/features/time-tracking/current-assignees";
 
 /**
  * Quién da por terminada una tarea cuando la OT tiene dos operarios (WorkOrderExecutor):
  *
  * - Tarea «firman todos» (Task.signoffAll, p. ej. preparación de chapas): firman todos los que la
  *   tienen asignada (los elegidos de la OT y los que la tienen ahora en el planning publicado, ver
- *   currentAssigneeIds); si solo hay una persona, la cierra ella sola. Es independiente de
+ *   requiredSignerIds); si solo hay una persona, la cierra ella sola. Es independiente de
  *   requiredWorkers. Quien la tuvo y ya no está exigido también firma: no la cierra por los demás.
  *   Cada firma deja de mostrar la tarea en la cola de quien firma; la tarea se cierra de verdad
- *   cuando han firmado todos los operarios de la OT. Las horas de cada uno se suman a la tarea.
+ *   cuando han firmado todos los operarios de la OT. Si al cambiar quién firma ya han firmado todos,
+ *   les vuelve a salir para cerrarla (isPendingFor). Las horas de cada uno se suman a la tarea.
  * - Resto de tareas: basta con uno, responsable o apoyo. Al cerrarla deja de salirles a los dos;
  *   las horas de cada uno se conservan.
  */
@@ -20,27 +21,20 @@ export type CompletionDecision = "close" | "signoff";
 export function resolveCompletion(params: {
   /** La tarea la dan por terminada todos sus operarios (catálogo: «Firman todos»). */
   signoffAll: boolean;
-  /** Operarios elegidos a mano para la OT, por orden (el primero es el responsable). */
-  executorIds: string[];
-  /**
-   * Personas que tienen ahora esta tarea en el planning publicado. En las tareas de varios operarios
-   * (requiredWorkers > 1) las asigna el planificador, sin pasar por los elegidos de la OT.
-   */
-  plannedIds?: string[];
+  /** Quién tiene que firmarla (requiredSignerIds). */
+  requiredIds: string[];
   /** Quienes la tuvieron asignada o trabajaron en ella. */
   formerIds?: string[];
   /** Quien completa; null si no es una persona del taller (p. ej. admin sin ficha). */
   personId: string | null;
-  /** Quiénes han firmado ya esta tarea, sin contar a `personId`. */
+  /** Quiénes han firmado ya esta tarea. */
   signedIds: string[];
 }): CompletionDecision {
-  const { signoffAll, executorIds, plannedIds = [], formerIds = [], personId, signedIds } = params;
+  const { signoffAll, requiredIds, formerIds = [], personId, signedIds } = params;
   if (!signoffAll) return "close";
-  // Firman todos los que la tienen asignada.
-  const required = [...new Set([...executorIds, ...plannedIds])];
-  if (!personId || (!required.includes(personId) && !formerIds.includes(personId))) return "close";
+  if (!personId || (!requiredIds.includes(personId) && !formerIds.includes(personId))) return "close";
   const signed = new Set([...signedIds, personId]);
-  return required.every((id) => signed.has(id)) ? "close" : "signoff";
+  return requiredIds.every((id) => signed.has(id)) ? "close" : "signoff";
 }
 
 /** Resultado de dar tareas por terminadas: cuántas solo quedaron firmadas por esta persona. */
@@ -72,12 +66,11 @@ export async function completeTasksAsPerson(
       ? []
       : await tx.workOrderExecutor.findMany({
           where: { workOrderId: { in: workOrderIds } },
-          orderBy: { position: "asc" },
-          select: { workOrderId: true, personId: true },
+          select: { workOrderId: true, personId: true, person: { select: { isActive: true } } },
         });
-  const executorsByOt = new Map<string, string[]>();
+  const executorsByOt = new Map<string, typeof executorRows>();
   for (const row of executorRows) {
-    executorsByOt.set(row.workOrderId, [...(executorsByOt.get(row.workOrderId) ?? []), row.personId]);
+    executorsByOt.set(row.workOrderId, [...(executorsByOt.get(row.workOrderId) ?? []), row]);
   }
 
   const syncTaskIds = syncTasks.map((t) => t.id);
@@ -115,7 +108,6 @@ export async function completeTasksAsPerson(
     rows.push(row);
     plannedByTask.set(row.taskId, rows);
   }
-  const inactiveIds = new Set(plannedRows.filter((r) => !r.person.isActive).map((r) => r.personId));
 
   // Tareas en las que ya ha trabajado quien completa. Si entra como sustituto, la cierra como siempre.
   const [workedRows, substituteRows] =
@@ -142,10 +134,10 @@ export async function completeTasksAsPerson(
     const isFormer =
       !substituteTaskIds.has(task.id) &&
       (workedTaskIds.has(task.id) || rows.some((r) => r.personId === personId));
+    const executors = task.workOrderId ? (executorsByOt.get(task.workOrderId) ?? []) : [];
     const decision = resolveCompletion({
       signoffAll: task.signoffAll,
-      executorIds: task.workOrderId ? (executorsByOt.get(task.workOrderId) ?? []) : [],
-      plannedIds: [...currentAssigneeIds(rows, todayPlanningDate())].filter((id) => !inactiveIds.has(id)),
+      requiredIds: [...requiredSignerIds(rows, executors, todayPlanningDate())],
       formerIds: personId && isFormer ? [personId] : [],
       personId,
       signedIds: signedByTask.get(task.id) ?? [],

@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { getMondayOf, isoWeek } from "@/lib/week";
 import { isTaskUnlocked } from "@/features/projects/lamp-tasks";
 import { completeTask, recordAndCompleteGroupedOtTasks, startTimer } from "@/features/time-tracking/actions";
+import { loadWorkerQueue } from "@/features/time-tracking/worker-queue";
 import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import { buildWorld, createPlannableLamp, expectFail, loginAs, unwrap, type World } from "@/test/integration/world";
 
@@ -291,6 +292,162 @@ describe("firman todos: quién tiene que firmar tras replanificar", () => {
       quantity: 1,
     }));
     expect((await prisma.task.findUniqueOrThrow({ where: { id: taskId } })).isCompleted).toBe(true);
+  });
+});
+
+describe("firman todos: la cola enseña la tarea a quien tiene que firmarla o cerrarla", () => {
+  let ot: Ot;
+  let taskId: string;
+
+  beforeEach(async () => {
+    ot = await cncOt(1);
+    taskId = ot.ids[0]!;
+    await prisma.task.update({ where: { id: taskId }, data: { signoffAll: true } });
+  });
+
+  async function choose(...people: PersonKey[]) {
+    await prisma.workOrderExecutor.deleteMany({ where: { workOrderId: ot.otId } });
+    await prisma.workOrderExecutor.createMany({
+      data: people.map((p, position) => ({ workOrderId: ot.otId, personId: world.people[p].id, position })),
+    });
+  }
+  const planToday = (...people: PersonKey[]) => plan(today(), people.map((person) => ({ taskId, person })));
+
+  function queueOf(person: PersonKey, naveId = world.naves.n1.id) {
+    return loadWorkerQueue(prisma, {
+      personId: world.people[person].id,
+      today: today(),
+      viewMode: "published_only",
+      naveScope: [naveId],
+    });
+  }
+  /** Quién ve la tarea en su cola. */
+  async function seenBy() {
+    const people: PersonKey[] = ["ana", "bea", "carl"];
+    const queues = await Promise.all(people.map((p) => queueOf(p)));
+    return people.filter((_, i) => queues[i]!.some((item) => item.task.id === taskId));
+  }
+  async function complete(person: PersonKey) {
+    await loginAs(world.users[person].email);
+    unwrap(await completeTask({ taskId }));
+    return (await prisma.task.findUniqueOrThrow({ where: { id: taskId } })).isCompleted;
+  }
+
+  it("elegidos Ana y Bea, planificados Bea y Carl: Ana la ve aunque no esté planificada, firma y se cierra", async () => {
+    await choose("ana", "bea");
+    await planToday("bea", "carl");
+    expect(await seenBy()).toEqual(["ana", "bea", "carl"]);
+    expect((await queueOf("ana"))[0]).toMatchObject({ slots: [], isOverdue: false, isSubstitute: false });
+
+    expect(await complete("bea")).toBe(false);
+    expect(await seenBy()).toEqual(["ana", "carl"]);
+    expect(await complete("carl")).toBe(false);
+    expect(await seenBy()).toEqual(["ana"]);
+    expect(await complete("ana")).toBe(true);
+    expect(await seenBy()).toEqual([]);
+    expect(await otStatus(ot)).toBe(WorkOrderStatus.CLOSED);
+  });
+
+  /** Ana y Bea; Bea firma; la OT pasa a solo Bea y se vuelve a publicar. */
+  async function soloBeaYaFirmada() {
+    await choose("ana", "bea");
+    await planToday("ana", "bea");
+    expect(await complete("bea")).toBe(false);
+    await choose("bea");
+    await prisma.planningAssignment.deleteMany({});
+    await planToday("bea");
+  }
+
+  it("si la única exigida ya firmó, la ve y «Completar» la cierra sin duplicar firmas ni horas", async () => {
+    await soloBeaYaFirmada();
+    expect(await seenBy()).toEqual(["bea"]);
+    expect(await complete("bea")).toBe(true);
+    expect(await seenBy()).toEqual([]);
+    expect(await prisma.taskSignoff.count()).toBe(1);
+    expect(await prisma.timeEntry.count()).toBe(0);
+    expect(await otStatus(ot)).toBe(WorkOrderStatus.CLOSED);
+  });
+
+  it("lo mismo con el timer en marcha y con el registro manual", async () => {
+    await soloBeaYaFirmada();
+    await loginAs(world.users.bea.email);
+    const timerEntryId = await runningTimer(ot, taskId, world.users.bea.id);
+    unwrap(await recordAndCompleteGroupedOtTasks({ mode: "timer", taskId, timerEntryId, quantity: 1 }));
+    expect(await completedIn(ot)).toEqual([1]);
+    expect(await prisma.timeEntry.count()).toBe(1);
+    expect(await prisma.taskSignoff.count()).toBe(1);
+
+    await prisma.task.update({ where: { id: taskId }, data: { isCompleted: false } });
+    await prisma.timeEntry.deleteMany({});
+    unwrap(await manual(ot, taskId, 1));
+    expect(await completedIn(ot)).toEqual([1]);
+    expect(await prisma.timeEntry.count()).toBe(1);
+  });
+
+  it("si ya firmaron todas las exigidas y sigue abierta, la ve cualquiera de ellas y quien ya no está no", async () => {
+    await choose("ana", "bea");
+    await planToday("ana", "bea", "carl");
+    await complete("ana");
+    await complete("bea");
+    expect(await seenBy()).toEqual(["carl"]);
+    await prisma.planningAssignment.deleteMany({ where: { personId: world.people.carl.id } });
+    expect(await seenBy()).toEqual(["ana", "bea"]);
+    expect(await complete("ana")).toBe(true);
+    expect(await prisma.taskSignoff.count()).toBe(2);
+  });
+
+  it("quien firmó no puede volver a registrar mientras falte otra firma", async () => {
+    await choose("ana", "bea");
+    await planToday("ana", "bea");
+    await complete("bea");
+    expect(expectFail(await manual(ot, taskId, 1))).toMatch(/Ya has dado por terminada/);
+    expect(await prisma.timeEntry.count()).toBe(0);
+  });
+
+  it("solo con planning visible, de su nave y proyecto activo", async () => {
+    await choose("ana", "bea");
+    expect(await seenBy()).toEqual([]); // sin planificar
+    await planToday("bea");
+    await prisma.planning.updateMany({ data: { status: PlanningStatus.DRAFT } });
+    expect(await seenBy()).toEqual([]);
+    await prisma.planning.updateMany({ data: { status: PlanningStatus.PUBLISHED } });
+    expect(await seenBy()).toEqual(["ana", "bea"]);
+    expect(await queueOf("ana", world.naves.n2.id)).toEqual([]);
+    await prisma.project.updateMany({ data: { isActive: false } });
+    expect(await seenBy()).toEqual([]);
+  });
+
+  it("la elegida sin franja no se cuela delante de sus retrasadas, y hereda el retraso de la tarea", async () => {
+    const other = await cncOt(1);
+    await choose("ana", "bea");
+    await plan(weeksFromNow(-1), [{ taskId: other.ids[0]!, person: "ana" }]);
+    await planToday("bea");
+    expect((await queueOf("ana")).map((i) => [i.task.id, i.isOverdue])).toEqual([
+      [other.ids[0], true],
+      [taskId, false],
+    ]);
+    await prisma.planningAssignment.deleteMany({ where: { taskId } });
+    await plan(weeksFromNow(-2), [{ taskId, person: "bea" }]);
+    expect((await queueOf("ana")).map((i) => [i.task.id, i.isOverdue])).toEqual([
+      [taskId, true],
+      [other.ids[0], true],
+    ]);
+  });
+
+  it("una persona dada de baja no se exige aunque siga elegida", async () => {
+    await choose("ana", "bea");
+    await planToday("bea");
+    await prisma.person.update({ where: { id: world.people.ana.id }, data: { isActive: false } });
+    expect(await complete("bea")).toBe(true);
+  });
+
+  it("sin «Firman todos» nada cambia: la elegida sin planificar no la ve y una la cierra", async () => {
+    await prisma.task.update({ where: { id: taskId }, data: { signoffAll: false } });
+    await choose("ana", "bea");
+    await planToday("bea", "carl");
+    expect(await seenBy()).toEqual(["bea", "carl"]);
+    expect(await complete("carl")).toBe(true);
+    expect(await seenBy()).toEqual([]);
   });
 });
 
