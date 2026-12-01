@@ -1,7 +1,14 @@
 import type { Prisma, PrismaClient } from "@/generated/prisma";
+import type { DashboardContext } from "@/lib/context";
+import { prisma } from "@/lib/db";
+import { naveScopeFromContext } from "@/lib/nave-filter";
+import { getMondayOf } from "@/lib/week";
 import { planningStatusFilter, type PlanningViewMode } from "@/features/planning/planning-visibility";
+import { getPlanningViewModeForContext } from "@/features/planning/planning-view-mode-server";
 import { productiveTaskSystemKindWhere } from "@/features/planning/productive-task-filter";
 import { rangeLabel } from "@/features/planning/engine/slot-format";
+import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
+import { currentAssigneeIds } from "@/features/time-tracking/current-assignees";
 import { formatShortDate } from "@/lib/format";
 
 const taskSelect = {
@@ -9,6 +16,7 @@ const taskSelect = {
   projectId: true,
   process: true,
   lampId: true,
+  lampElementId: true,
   order: true,
   systemKind: true,
   workOrderId: true,
@@ -63,22 +71,23 @@ export function plannedSlotLabel(slot: PlannedSlot, withDate = false): string {
  * Cola de «Mis horas» de una persona, en el orden en que se muestra: retrasadas, lo planificado
  * desde esta semana y lo que cubre como sustituto.
  *
- * Retrasada = sin hacer y con la última asignación visible en una semana pasada. Si se replanifica,
- * manda la asignación nueva: si es de otra persona, deja de salirle a la de antes.
+ * Si se replanifica manda la asignación nueva (currentAssigneeIds): si es de otra persona, deja de
+ * salirle a la de antes. Retrasada = sin hacer y con la última asignación visible en una semana pasada.
  */
 export async function loadWorkerQueue(
   db: PrismaClient,
   params: {
     personId: string | null;
-    /** Lunes (UTC) de la semana en curso. */
-    monday: Date;
+    /** Día de planning de hoy. */
+    today: Date;
     viewMode: PlanningViewMode;
     /** null = todas las naves. */
     naveScope: string[] | null;
   },
 ): Promise<WorkerQueueItem[]> {
-  const { personId, monday, viewMode, naveScope } = params;
+  const { personId, today, viewMode, naveScope } = params;
   if (!personId) return [];
+  const monday = getMondayOf(today);
 
   const naveWhere = naveScope !== null ? { naveId: { in: naveScope } } : {};
   const visiblePlanning = { ...planningStatusFilter(viewMode), ...naveWhere };
@@ -91,51 +100,17 @@ export async function loadWorkerQueue(
     ...naveWhere,
   } satisfies Prisma.TaskWhereInput;
 
-  const plannings = await db.planning.findMany({
-    where: { ...visiblePlanning, weekStart: { gte: monday } },
-    select: {
-      assignments: {
-        where: { personId, task: { isCompleted: false } },
-        select: { taskId: true, date: true, startSlot: true, endSlot: true },
-        orderBy: [{ date: "asc" }, { startSlot: "asc" }],
-      },
-    },
-  });
-  const slotsByTask = new Map<string, PlannedSlot[]>();
-  for (const { taskId, ...slot } of plannings.flatMap((p) => p.assignments)) {
-    slotsByTask.set(taskId, [...(slotsByTask.get(taskId) ?? []), slot]);
-  }
-  const assignedIds = [...slotsByTask.keys()];
-
-  const pastPlanning = { ...visiblePlanning, weekStart: { lt: monday } };
-  const [assigned, substitute, pastTasks] = await Promise.all([
-    assignedIds.length === 0
-      ? Promise.resolve([])
-      : db.task.findMany({
-          where: { ...pendingTask, id: { in: assignedIds }, participants: { none: {} } },
-          select: taskSelect,
-        }),
-    db.task.findMany({
-      where: {
-        ...pendingTask,
-        id: { notIn: assignedIds },
-        participants: { some: { personId } },
-      },
-      select: taskSelect,
-    }),
+  const [planned, substitute] = await Promise.all([
     db.task.findMany({
       where: {
         ...pendingTask,
         participants: { none: {} },
-        assignments: {
-          some: { personId, planning: pastPlanning },
-          none: { planning: { ...visiblePlanning, weekStart: { gte: monday } } },
-        },
+        assignments: { some: { personId, planning: visiblePlanning } },
       },
       select: {
         ...taskSelect,
         assignments: {
-          where: { planning: pastPlanning },
+          where: { planning: visiblePlanning },
           select: {
             personId: true,
             date: true,
@@ -147,31 +122,43 @@ export async function loadWorkerQueue(
         },
       },
     }),
-  ]);
-  const assignedById = new Map(assigned.map((task) => [task.id, task]));
-
-  const overdue = pastTasks
-    .map(({ assignments, ...task }) => {
-      // Entre semanas pasadas también manda la última en que se planificó.
-      const lastWeek = Math.max(...assignments.map((a) => a.planning.weekStart.getTime()));
-      const slots = assignments
-        .filter((a) => a.personId === personId && a.planning.weekStart.getTime() === lastWeek)
-        .map(({ date, startSlot, endSlot }) => ({ date, startSlot, endSlot }));
-      return { task, slots, isSubstitute: false, isOverdue: true };
-    })
-    .filter((item) => item.slots.length > 0)
-    .sort(
-      (a, b) =>
-        a.slots[0]!.date.getTime() - b.slots[0]!.date.getTime() ||
-        a.slots[0]!.startSlot - b.slots[0]!.startSlot,
-    );
-
-  return [
-    ...overdue,
-    ...assignedIds.flatMap((id) => {
-      const task = assignedById.get(id);
-      return task ? [{ task, slots: slotsByTask.get(id) ?? [], isSubstitute: false, isOverdue: false }] : [];
+    db.task.findMany({
+      where: {
+        ...pendingTask,
+        assignments: { none: { personId, planning: { ...visiblePlanning, weekStart: { gte: monday } } } },
+        participants: { some: { personId } },
+      },
+      select: taskSelect,
     }),
-    ...substitute.map((task) => ({ task, slots: [], isSubstitute: true, isOverdue: false })),
-  ];
+  ]);
+
+  const mine = planned.flatMap(({ assignments, ...task }) => {
+    if (!currentAssigneeIds(assignments, today).has(personId)) return [];
+    const lastWeek = Math.max(...assignments.map((a) => a.planning.weekStart.getTime()));
+    const isOverdue = lastWeek < monday.getTime();
+    // De una retrasada, las franjas de su última semana; del resto, las de esta semana en adelante.
+    const slotsFrom = isOverdue ? lastWeek : monday.getTime();
+    const slots = assignments
+      .filter((a) => a.personId === personId && a.planning.weekStart.getTime() >= slotsFrom)
+      .map(({ date, startSlot, endSlot }) => ({ date, startSlot, endSlot }));
+    return [{ task, slots, isSubstitute: false, isOverdue }];
+  });
+  // Por franja, así que las retrasadas quedan siempre delante.
+  mine.sort(
+    (a, b) =>
+      (a.slots[0]?.date.getTime() ?? 0) - (b.slots[0]?.date.getTime() ?? 0) ||
+      (a.slots[0]?.startSlot ?? 0) - (b.slots[0]?.startSlot ?? 0),
+  );
+
+  return [...mine, ...substitute.map((task) => ({ task, slots: [], isSubstitute: true, isOverdue: false }))];
+}
+
+/** La cola que ve en «Mis horas» quien ha entrado. */
+export async function loadWorkerQueueForContext(ctx: DashboardContext): Promise<WorkerQueueItem[]> {
+  return loadWorkerQueue(prisma, {
+    personId: ctx.personId,
+    today: todayPlanningDate(),
+    viewMode: await getPlanningViewModeForContext(ctx),
+    naveScope: naveScopeFromContext(ctx),
+  });
 }

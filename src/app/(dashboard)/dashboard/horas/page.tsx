@@ -2,7 +2,6 @@ import { Role, TaskSystemKind } from "@/generated/prisma";
 import { naveScopeFromContext } from "@/lib/nave-filter";
 import { requireDashboardContext } from "@/lib/context";
 import { prisma } from "@/lib/db";
-import { getPlanningViewModeForContext } from "@/features/planning/planning-view-mode-server";
 import { getMondayOf } from "@/lib/week";
 import { PageHeader } from "../../_components/page-header";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,7 +12,9 @@ import { AdHocTasksPanel } from "./ad-hoc-tasks-panel";
 import { slotEndToHour, slotToHour } from "@/features/planning/engine/slot-format";
 import { planningRangeToDatetimeLocal } from "@/lib/datetime-local";
 import { workOrderGroupKey } from "@/features/work-orders/group-key";
-import { loadWorkerQueue, plannedSlotLabel } from "@/features/time-tracking/worker-queue";
+import { taskChainKey } from "@/features/planning/task-chain-key";
+import { taskBlockedReason, type ChainTask } from "@/features/time-tracking/blocked-reason";
+import { loadWorkerQueueForContext, plannedSlotLabel } from "@/features/time-tracking/worker-queue";
 import { loadDoneHoursByTaskIds, resolveTaskDoneHours } from "@/features/time-tracking/task-hours-derived";
 import type { ManualBreakScheduleSnapshot } from "./task-queue-panel";
 
@@ -49,7 +50,6 @@ export default async function HorasPage() {
         ? { naveId: { in: [] as string[] } }
         : undefined;
 
-  const viewMode = await getPlanningViewModeForContext(ctx);
   const scheduleOverrideStart = new Date(monday);
   scheduleOverrideStart.setUTCDate(scheduleOverrideStart.getUTCDate() - 30);
   const scheduleOverrideEnd = new Date(monday);
@@ -66,12 +66,7 @@ export default async function HorasPage() {
       orderBy: { startedAt: "desc" },
     }),
     getProcessBadgeStylesByCode(),
-    loadWorkerQueue(prisma, {
-      personId: ctx.personId ?? null,
-      monday,
-      viewMode,
-      naveScope,
-    }),
+    loadWorkerQueueForContext(ctx),
     ctx.personId
       ? prisma.task.findMany({
           where: {
@@ -261,6 +256,7 @@ export default async function HorasPage() {
           select: {
             id: true,
             lampId: true,
+            lampElementId: true,
             order: true,
             process: true,
             isCompleted: true,
@@ -290,33 +286,21 @@ export default async function HorasPage() {
       .filter((x) => x.taskId && x._max.endedAt)
       .map((x) => [x.taskId!, x._max.endedAt!]),
   );
-  const tasksByLamp = new Map<string, typeof lampTasks>();
-  for (const task of lampTasks) {
-    const list = tasksByLamp.get(task.lampId) ?? [];
-    list.push(task);
-    tasksByLamp.set(task.lampId, list);
+  const chainByElement = new Map<string, ChainTask[]>();
+  for (const { _count, ...task } of lampTasks) {
+    const key = taskChainKey(task);
+    const chain = chainByElement.get(key) ?? [];
+    chain.push({ ...task, signoffCount: _count.signoffs });
+    chainByElement.set(key, chain);
   }
 
   function blockedReasonForTask(task: (typeof queueTasks)[number]): string | null {
-    const lampList = (tasksByLamp.get(task.lampId) ?? []).sort((a, b) => a.order - b.order);
-    const prev = [...lampList].reverse().find((x) => x.order < task.order);
-    if (!prev) return null;
-    if (!prev.isCompleted) {
-      const prevLabel = processLabels[prev.process] ?? prev.process;
-      if (prev.signoffAll && prev._count.signoffs > 0) {
-        return `Bloqueada: ${prevLabel} está pendiente de que la termine otro operario.`;
-      }
-      return `Bloqueada: aún no se ha completado ${prevLabel}.`;
-    }
-    const waitHours = waitHoursByProcess.get(prev.process) ?? 0;
-    if (waitHours <= 0) return null;
-    const prevEnded = lastEndedByTask.get(prev.id);
-    if (!prevEnded) return null;
-    const unlockAt = new Date(prevEnded.getTime() + waitHours * 3600000);
-    if (unlockAt > now) {
-      return `En espera por secado hasta ${unlockAt.toLocaleString("es-ES", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" })}.`;
-    }
-    return null;
+    return taskBlockedReason(task, chainByElement.get(taskChainKey(task)) ?? [], {
+      processLabels,
+      waitHoursByProcess,
+      lastEndedByTask,
+      now,
+    });
   }
 
   const workerQueue = queueItems.map(({ task: t, slots, isSubstitute, isOverdue }) => ({

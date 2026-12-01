@@ -381,7 +381,13 @@ export function TaskQueuePanel({
                     timer en esta tarea o usa registro manual.
                   </div>
                 ) : null}
-                <div className="hidden md:block text-xs text-muted-foreground">
+                <div
+                  className={cn(
+                    "text-xs text-muted-foreground",
+                    // En el móvil solo la fecha de las retrasadas.
+                    !activeTask.isOverdue && "hidden md:block",
+                  )}
+                >
                   {activeTask.isSubstitute
                     ? "Cubriendo tarea planificada de otra persona"
                     : `Horario planificado: ${
@@ -456,7 +462,7 @@ export function TaskQueuePanel({
                     if (!activeTask) return;
                     startTransition(async () => {
                       const result =
-                        isGroupedActiveTask && openTimer && isTimerOnActiveTask
+                        openTimer && isTimerOnActiveTask
                           ? await recordAndCompleteGroupedOtTasks({
                               mode: "timer",
                               taskId: activeTask.id,
@@ -538,8 +544,8 @@ export function TaskQueuePanel({
                       />
                     </div>
                     <p className="text-xs text-muted-foreground">
-                      Se registrarán entradas individuales para las {groupedQuantity} primeras
-                      tareas pendientes del grupo.
+                      Se registrarán entradas individuales para {groupedQuantity} tareas: la
+                      elegida y las siguientes de tu cola en la OT.
                     </p>
                   </div>
                   <DialogFooter>
@@ -596,7 +602,7 @@ export function TaskQueuePanel({
               <p className="text-xs text-muted-foreground">
                 Selecciona una tarea libre para fichar sobre ella.
               </p>
-              <ul className={cn("space-y-2", queue.length > 5 && "max-h-96 overflow-y-auto pr-1")}>
+              <ul className="space-y-2">
                 {(showAllQueue ? displayQueue : displayQueue.slice(0, 20)).map((t, idx) => {
                   const isActive =
                     activeTask?.id === t.id ||

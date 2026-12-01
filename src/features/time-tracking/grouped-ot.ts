@@ -40,19 +40,10 @@ function distributeHoursByWeights(totalHours: number, weights: number[]): number
   if (weights.length === 0) return [];
   const sumWeights = weights.reduce((sum, value) => sum + value, 0);
   if (sumWeights <= 0) {
-    const evenHours = totalHours / weights.length;
-    return weights.map((_, index) =>
-      index === weights.length - 1 ? totalHours - evenHours * index : evenHours,
-    );
+    return weights.map(() => totalHours / weights.length);
   }
 
-  const precision = 6;
-  const rounded = weights.map((weight) =>
-    Number(((totalHours * weight) / sumWeights).toFixed(precision)),
-  );
-  const assignedBeforeLast = rounded.slice(0, -1).reduce((sum, value) => sum + value, 0);
-  rounded[rounded.length - 1] = Number((totalHours - assignedBeforeLast).toFixed(precision));
-  return rounded;
+  return weights.map((weight) => (totalHours * weight) / sumWeights);
 }
 
 export function distributeHoursByMeasure(
@@ -73,40 +64,39 @@ export function distributeHoursByEstimatedHours(
   );
 }
 
+/**
+ * Reparte los rangos, en orden, entre las tareas en proporción a sus horas. Trabaja en milisegundos
+ * enteros y acumulados, así que los tramos cubren los rangos exactamente, sin huecos ni restos.
+ */
 export function splitRangesByTaskHours(
   ranges: GroupedOtTimeRange[],
   taskHours: number[],
 ): GroupedOtEntrySegment[][] {
-  const cursor = ranges.map((range) => ({
-    currentMs: range.startedAt.getTime(),
-    endMs: range.endedAt.getTime(),
-  }));
   const allocations: GroupedOtEntrySegment[][] = taskHours.map(() => []);
-  const epsilonMs = 1;
-  let rangeIndex = 0;
+  const totalMs = ranges.reduce((sum, r) => sum + (r.endedAt.getTime() - r.startedAt.getTime()), 0);
+  const totalHours = taskHours.reduce((sum, hours) => sum + hours, 0);
+  // Hasta qué milisegundo trabajado llega cada tarea.
+  let accumulated = 0;
+  const taskEnds = taskHours.map((hours, index) => {
+    accumulated += hours;
+    return index === taskHours.length - 1 ? totalMs : Math.round((totalMs * accumulated) / totalHours);
+  });
 
-  for (let taskIndex = 0; taskIndex < taskHours.length; taskIndex += 1) {
-    let remainingMs = Math.max(0, taskHours[taskIndex] * 3600000);
-    while (remainingMs > epsilonMs) {
-      while (rangeIndex < cursor.length && cursor[rangeIndex].currentMs >= cursor[rangeIndex].endMs) {
-        rangeIndex += 1;
-      }
-      if (rangeIndex >= cursor.length) {
-        throw new Error("No hay suficiente rango de tiempo para repartir las horas seleccionadas.");
-      }
-
-      const range = cursor[rangeIndex];
-      const availableMs = range.endMs - range.currentMs;
-      const chunkMs = Math.min(availableMs, remainingMs);
-      const startedAt = new Date(range.currentMs);
-      const endedAt = new Date(range.currentMs + chunkMs);
-      allocations[taskIndex].push({
-        startedAt,
-        endedAt,
+  let taskIndex = 0;
+  let workedMs = 0;
+  for (const range of ranges) {
+    let currentMs = range.startedAt.getTime();
+    const endMs = range.endedAt.getTime();
+    while (currentMs < endMs) {
+      while (taskEnds[taskIndex]! <= workedMs) taskIndex += 1;
+      const chunkMs = Math.min(endMs - currentMs, taskEnds[taskIndex]! - workedMs);
+      allocations[taskIndex]!.push({
+        startedAt: new Date(currentMs),
+        endedAt: new Date(currentMs + chunkMs),
         hours: chunkMs / 3600000,
       });
-      range.currentMs += chunkMs;
-      remainingMs -= chunkMs;
+      currentMs += chunkMs;
+      workedMs += chunkMs;
     }
   }
 

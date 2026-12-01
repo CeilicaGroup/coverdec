@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { createManualEntriesFromRanges } from "@/features/time-tracking/actions";
+import { completeTask, createManualEntriesFromRanges, recordAndCompleteGroupedOtTasks } from "@/features/time-tracking/actions";
 import { toast } from "sonner";
-import { TaskQueuePanel, type WorkerQueueTask } from "./task-queue-panel";
+import { TaskQueuePanel, type OpenTimerInfo, type WorkerQueueTask } from "./task-queue-panel";
 
 vi.mock("@/features/time-tracking/actions", () => ({
   completeTask: vi.fn(),
-  recordAndCompleteGroupedOtTasks: vi.fn(),
+  recordAndCompleteGroupedOtTasks: vi.fn(async () => ({ ok: true, data: { signedOnly: 0 } })),
   startTimer: vi.fn(),
   stopTimer: vi.fn(),
   createManualEntriesFromRanges: vi.fn(async () => ({ ok: true, data: { signedOnly: false } })),
@@ -45,7 +45,7 @@ function task(id: string, projectId: string, lampName: string): WorkerQueueTask 
 }
 
 // Lo mismo que arma page.tsx a partir de la cola.
-function panel(queue: WorkerQueueTask[]) {
+function panel(queue: WorkerQueueTask[], openTimer: OpenTimerInfo | null = null) {
   const projects = [...new Set(queue.map((t) => t.projectId))].map((projectId) => {
     const tasks = queue.filter((t) => t.projectId === projectId);
     return {
@@ -70,7 +70,7 @@ function panel(queue: WorkerQueueTask[]) {
       queue={queue}
       projects={projects}
       manualBreakSchedule={null}
-      openTimer={null}
+      openTimer={openTimer}
     />
   );
 }
@@ -114,6 +114,42 @@ describe("TaskQueuePanel: tareas retrasadas", () => {
     // También en la tarjeta de la tarea activa, que es la primera retrasada.
     expect(screen.getAllByText("· Retrasada")).toHaveLength(2);
   });
+
+  it("en el móvil la tarjeta activa enseña la fecha si es retrasada (y solo entonces)", () => {
+    const late = { ...task("a", "p", "Panel A"), isOverdue: true, plannedRanges: ["lun 23/11/2026 08:00–10:00"] };
+    const onTime = { ...task("b", "p", "Panel B"), plannedRanges: ["mar 08:00–10:00"] };
+    const view = render(panel([late]));
+    expect(screen.getByText(/^Horario planificado: lun 23/).className).not.toContain("hidden");
+    view.rerender(panel([onTime]));
+    expect(screen.getByText(/^Horario planificado: mar/).className).toContain("hidden");
+  });
+
+  it("la lista no se corta con un scroll interno que esconda lo de hoy", () => {
+    render(panel(Array.from({ length: 8 }, (_, i) => task(`t${i}`, "p", `Panel ${i}`))));
+    expect(document.querySelectorAll("li")).toHaveLength(8);
+    expect(document.querySelector("ul")!.className).not.toMatch(/max-h|overflow/);
+  });
+});
+
+describe("TaskQueuePanel: «Completar 1» con el timer en marcha", () => {
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(cleanup);
+
+  it.each([["OT de una sola tarea", "ot-1"], ["tarea sin OT", null]])(
+    "%s: para el timer y completa guardando las horas",
+    async (_name, workOrderId) => {
+      const t = { ...task("a", "p", "Panel A"), workOrderId };
+      render(panel([t], { id: "timer-1", startedAt: new Date().toISOString(), taskId: "a", projectName: "p" }));
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Completar 1" })));
+      expect(recordAndCompleteGroupedOtTasks).toHaveBeenCalledWith({
+        mode: "timer",
+        taskId: "a",
+        timerEntryId: "timer-1",
+        quantity: 1,
+      });
+      expect(completeTask).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("TaskQueuePanel: registro manual con la cola cambiando", () => {

@@ -43,6 +43,21 @@ describe("resolveCompletion", () => {
     expect(resolveCompletion({ signoffAll: true, executorIds: [], plannedIds: ["ana", "luis"], personId: "otro", signedIds: [] })).toBe("close");
   });
 
+  it("firman todos: quien la tuvo y ya no está exigido firma, y solo cierra si ya firmaron los demás", () => {
+    const p = { signoffAll: true, executorIds: [] as string[], plannedIds: ["luis", "eva"], formerIds: ["ana", "luis"], personId: "ana" };
+    expect(resolveCompletion({ ...p, signedIds: [] })).toBe("signoff");
+    expect(resolveCompletion({ ...p, signedIds: ["luis"] })).toBe("signoff");
+    expect(resolveCompletion({ ...p, signedIds: ["luis", "eva"] })).toBe("close");
+    // Con un solo exigido tampoco se lo salta.
+    expect(resolveCompletion({ ...p, plannedIds: ["luis"], signedIds: [] })).toBe("signoff");
+  });
+
+  it("firman todos: las firmas de quien ya no está exigido no bloquean", () => {
+    const p = { signoffAll: true, executorIds: [] as string[], plannedIds: ["luis", "eva"], formerIds: ["ana", "luis"] };
+    expect(resolveCompletion({ ...p, personId: "eva", signedIds: ["ana", "luis"] })).toBe("close");
+    expect(resolveCompletion({ ...p, personId: "eva", signedIds: ["ana"] })).toBe("signoff");
+  });
+
   it("junta elegidos de la OT y planificados sin duplicar", () => {
     const p = { signoffAll: true, executorIds: ["ana"], plannedIds: ["ana", "luis"] };
     expect(resolveCompletion({ ...p, personId: "luis", signedIds: [] })).toBe("signoff");

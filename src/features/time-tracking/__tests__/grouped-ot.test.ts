@@ -60,6 +60,40 @@ describe("grouped ot distribution", () => {
     expect(distributed[2]).toBeCloseTo(1, 8);
   });
 
+  it("reparte cualquier duración entre cualquier número de piezas sin perder ni un milisegundo", () => {
+    const start = Date.parse("2026-01-01T08:00:00.000Z");
+    const minute = 60_000;
+    const durations = [
+      1, 7, 999, 70 * minute, 3_661_001,
+      ...Array.from({ length: 600 }, (_, i) => (i + 1) * minute),
+      ...Array.from({ length: 400 }, (_, i) => 1 + i * 37_123 + (i % 7) * 13),
+    ];
+    const weightSets = [[2], [2, 2], [1, 1, 1], [3, 2, 1.5], [0, 0, 0], [0.1, 0, 2.7, 0.33], Array(7).fill(0.35), Array(260).fill(2)];
+    for (const ms of durations) {
+      // Un rango seguido y el mismo tiempo partido en dos con un hueco.
+      const half = Math.floor(ms / 2);
+      const rangeSets = [
+        [[start, start + ms]],
+        [[start, start + half], [start + half + minute, start + ms + minute]],
+      ];
+      for (const weights of weightSets) {
+        for (const set of rangeSets) {
+          const ranges = set.map(([a, b]) => ({ startedAt: new Date(a!), endedAt: new Date(b!) }));
+          const hours = distributeHoursByEstimatedHours(ms / 3_600_000, weights.map((estimatedHours) => ({ estimatedHours })));
+          const segments = splitRangesByTaskHours(ranges, hours).flat();
+          const label = `${ms} ms entre ${weights.length}`;
+          const total = segments.reduce((sum, s) => sum + (s.endedAt.getTime() - s.startedAt.getTime()), 0);
+          expect(total, label).toBe(ms);
+          expect(Math.abs(segments.reduce((sum, s) => sum + s.hours, 0) - ms / 3_600_000), label).toBeLessThan(1e-9);
+          for (const [i, s] of segments.entries()) {
+            if (s.endedAt <= s.startedAt) throw new Error(`tramo vacío: ${label}`);
+            if (i > 0 && s.startedAt < segments[i - 1]!.endedAt) throw new Error(`solape: ${label}`);
+          }
+        }
+      }
+    }
+  });
+
   it("splits timeline ranges according to assigned task hours", () => {
     const allocations = splitRangesByTaskHours(
       [

@@ -345,31 +345,41 @@ export function filterUnlockedTasks<
   });
 }
 
+/**
+ * De `taskIds`, las que se pueden trabajar: sin completar y sin procesos anteriores pendientes en su
+ * mismo elemento. La misma regla, para la pantalla, en time-tracking/blocked-reason.ts.
+ */
+export async function loadUnlockedTaskIds(
+  taskIds: string[],
+  tx: Prisma.TransactionClient = prisma,
+): Promise<Set<string>> {
+  const tasks = await tx.task.findMany({
+    where: { id: { in: taskIds }, isCompleted: false },
+    select: { id: true, lampId: true, lampElementId: true, order: true, systemKind: true },
+  });
+  const pending = await tx.task.findMany({
+    where: { lampId: { in: [...new Set(tasks.map((t) => t.lampId))] }, isCompleted: false },
+    select: { lampId: true, lampElementId: true, order: true },
+  });
+  const firstPending = new Map<string, number>();
+  for (const task of pending) {
+    const key = taskChainKey(task);
+    firstPending.set(key, Math.min(firstPending.get(key) ?? Infinity, task.order));
+  }
+  return new Set(
+    tasks
+      .filter(
+        (t) =>
+          t.systemKind === TaskSystemKind.AD_HOC ||
+          (firstPending.get(taskChainKey(t)) ?? Infinity) >= t.order,
+      )
+      .map((t) => t.id),
+  );
+}
+
 export async function isTaskUnlocked(
   taskId: string,
   tx: Prisma.TransactionClient = prisma,
 ): Promise<boolean> {
-  const task = await tx.task.findUnique({
-    where: { id: taskId },
-    select: {
-      lampId: true,
-      lampElementId: true,
-      order: true,
-      isCompleted: true,
-      systemKind: true,
-    },
-  });
-  if (!task) return false;
-  if (task.isCompleted) return false;
-  if (task.systemKind === TaskSystemKind.AD_HOC) return true;
-
-  const blockers = await tx.task.count({
-    where: {
-      lampId: task.lampId,
-      lampElementId: task.lampElementId,
-      order: { lt: task.order },
-      isCompleted: false,
-    },
-  });
-  return blockers === 0;
+  return (await loadUnlockedTaskIds([taskId], tx)).has(taskId);
 }

@@ -6,7 +6,7 @@ import { prisma } from "@/lib/db";
 import { requireDashboardContext } from "@/lib/context";
 import { childLogger } from "@/lib/logger";
 import { TimeEntrySource, type Prisma } from "@/generated/prisma";
-import { isTaskUnlocked } from "@/features/projects/lamp-tasks";
+import { isTaskUnlocked, loadUnlockedTaskIds } from "@/features/projects/lamp-tasks";
 import { assertNoTimeOverlap } from "@/features/time-tracking/overlap";
 import { Role } from "@/generated/prisma";
 import { resolveTimeEntryHours } from "@/features/time-tracking/entry-hours";
@@ -34,7 +34,12 @@ import {
 } from "@/features/time-tracking/break-handling";
 import { loadBreakScheduleForRanges } from "@/features/time-tracking/load-break-schedule";
 import { assertCanWorkOnAdHocTask } from "@/features/ad-hoc/assert-ad-hoc-participant";
-import { completeTasksAsPerson, type CompletionOutcome } from "@/features/time-tracking/task-signoff";
+import {
+  completeTasksAsPerson,
+  lockTaskForCompletion,
+  type CompletionOutcome,
+} from "@/features/time-tracking/task-signoff";
+import { loadWorkerQueueForContext } from "@/features/time-tracking/worker-queue";
 
 const log = childLogger({ module: "time-tracking.actions" });
 
@@ -261,7 +266,10 @@ export async function recordAndCompleteGroupedOtTasks(
       }
     }
 
+    const queueIds = (await loadWorkerQueueForContext(ctx)).map((item) => item.task.id);
+
     await prisma.$transaction(async (tx) => {
+      await lockTaskForCompletion(tx, data.taskId);
       const baseTask = await tx.task.findFirst({
         where: { id: data.taskId },
         select: {
@@ -278,7 +286,7 @@ export async function recordAndCompleteGroupedOtTasks(
       });
       if (!baseTask) throw new Error("Tarea no encontrada.");
       if (baseTask.isCompleted) throw new Error("La tarea ya está completada.");
-      if (!baseTask.workOrderId) {
+      if (!baseTask.workOrderId && data.quantity > 1) {
         throw new Error("Esta tarea no pertenece a una OT agrupable.");
       }
 
@@ -286,7 +294,7 @@ export async function recordAndCompleteGroupedOtTasks(
       // esta persona ya firmó, aunque otra aún no las haya firmado.
       const pendingTasks = await tx.task.findMany({
         where: {
-          workOrderId: baseTask.workOrderId,
+          ...(baseTask.workOrderId ? { workOrderId: baseTask.workOrderId } : { id: baseTask.id }),
           isCompleted: false,
           ...(ctx.personId ? { signoffs: { none: { personId: ctx.personId } } } : {}),
         },
@@ -310,20 +318,31 @@ export async function recordAndCompleteGroupedOtTasks(
         return a.id.localeCompare(b.id);
       });
 
-      if (pendingInOt.length === 0) {
-        throw new Error("No hay tareas pendientes en la OT seleccionada.");
+      if (!pendingInOt.some((task) => task.id === baseTask.id)) {
+        throw new Error("Ya has dado por terminada esta tarea.");
       }
-      if (data.quantity > pendingInOt.length) {
-        throw new Error(`Solo quedan ${pendingInOt.length} tareas pendientes en la OT.`);
+      // La elegida y las siguientes de la cola de quien registra; si la OT no está en su cola, las
+      // siguientes de la OT. Al llegar al final se sigue por el principio.
+      const pendingById = new Map(pendingInOt.map((task) => [task.id, task]));
+      const mine = queueIds.flatMap((id) => pendingById.get(id) ?? []);
+      const ordered = mine.length > 0 ? mine : pendingInOt;
+      const start = ordered.findIndex((task) => task.id === baseTask.id);
+      const candidates = [
+        pendingById.get(baseTask.id)!,
+        ...ordered.slice(start + 1),
+        ...ordered.slice(0, Math.max(0, start)),
+      ];
+      if (data.quantity > candidates.length) {
+        throw new Error(`Solo quedan ${candidates.length} tareas pendientes en la OT.`);
       }
 
-      const selectedTasks = pendingInOt.slice(0, data.quantity);
-      const selectedTaskIds = new Set(selectedTasks.map((task) => task.id));
-      if (!selectedTaskIds.has(baseTask.id)) {
-        throw new Error("Debes completar primero la tarea pendiente más prioritaria de la OT.");
-      }
-      const unlockState = await Promise.all(selectedTasks.map((task) => isTaskUnlocked(task.id)));
-      if (unlockState.some((isUnlocked) => !isUnlocked)) {
+      // Las bloqueadas se saltan; si la elegida lo está o no hay bastantes libres, no se completa nada.
+      const unlockedIds = await loadUnlockedTaskIds(
+        candidates.map((task) => task.id),
+        tx,
+      );
+      const selectedTasks = candidates.filter((task) => unlockedIds.has(task.id)).slice(0, data.quantity);
+      if (!unlockedIds.has(baseTask.id) || selectedTasks.length < data.quantity) {
         throw new Error(
           "Alguna tarea de la OT está bloqueada: completa antes los procesos anteriores del mismo elemento.",
         );
@@ -408,7 +427,7 @@ export async function recordAndCompleteGroupedOtTasks(
       }
 
       outcome = await completeTasksAsPerson(tx, selectedTasks, ctx.personId ?? null);
-      await closeWorkOrderIfAllTasksComplete(tx, baseTask.workOrderId);
+      if (baseTask.workOrderId) await closeWorkOrderIfAllTasksComplete(tx, baseTask.workOrderId);
     });
 
     log.info(
@@ -444,6 +463,7 @@ export async function completeTask(
 
   let outcome: CompletionOutcome = { signedOnly: 0 };
   await prisma.$transaction(async (tx) => {
+    await lockTaskForCompletion(tx, data.taskId);
     const task = await tx.task.findFirst({
       where: { id: data.taskId },
       select: { id: true, isCompleted: true, workOrderId: true, signoffAll: true },
@@ -477,6 +497,7 @@ export async function uncompleteTask(
   const data = completeTaskSchema.parse(input);
   await assertTaskAccessible(ctx, data.taskId);
   await prisma.$transaction(async (tx) => {
+    await lockTaskForCompletion(tx, data.taskId);
     const task = await tx.task.findFirst({
       where: { id: data.taskId },
       select: { workOrderId: true },
@@ -595,6 +616,7 @@ export async function createManualEntriesFromRanges(
 
   let outcome: CompletionOutcome = { signedOnly: 0 };
   await prisma.$transaction(async (tx) => {
+    if (data.markCompleted) await lockTaskForCompletion(tx, data.taskId);
     for (const r of handledRanges.ranges) {
       const hours = (r.endedAt.getTime() - r.startedAt.getTime()) / 3600000;
       await tx.timeEntry.create({
@@ -655,6 +677,8 @@ export async function deleteEntry(
   if (!entry) throw new Error("Registro no encontrado.");
   assertCanEditEntry(ctx, entry.userId);
   await prisma.$transaction(async (tx) => {
+    // Mismo orden de bloqueo que al completar (OT y luego tarea), para no cruzarse.
+    if (entry.taskId) await lockTaskForCompletion(tx, entry.taskId);
     await tx.timeEntry.delete({ where: { id: entry.id } });
     if (entry.taskId) await reopenTaskIfHoursFallShort(tx, entry.taskId);
   });
@@ -721,6 +745,7 @@ export async function updateEntry(
   );
 
   await prisma.$transaction(async (tx) => {
+    if (entry.taskId) await lockTaskForCompletion(tx, entry.taskId);
     await tx.timeEntry.update({
       where: { id: entry.id },
       data: {

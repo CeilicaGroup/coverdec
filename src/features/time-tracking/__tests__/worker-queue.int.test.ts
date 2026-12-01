@@ -8,7 +8,8 @@ import { loadWorkerQueue, plannedSlotLabel } from "@/features/time-tracking/work
 import { buildWorld, createPlannableLamp, loginAs, unwrap, type World } from "@/test/integration/world";
 
 const day = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
-// Semana en curso fija: lunes 30/11/2026.
+// Hoy, martes 1/12/2026, de la semana del lunes 30/11.
+const TODAY = "2026-12-01";
 const THIS_WEEK = "2026-11-30";
 const NEXT_WEEK = "2026-12-07";
 const LAST_WEEK = "2026-11-23";
@@ -64,11 +65,11 @@ async function plan(
 
 function queueOf(
   person: PersonKey,
-  opts: { viewMode?: PlanningViewMode; naveScope?: string[] | null; monday?: string } = {},
+  opts: { viewMode?: PlanningViewMode; naveScope?: string[] | null; today?: string } = {},
 ) {
   return loadWorkerQueue(prisma, {
     personId: world.people[person].id,
-    monday: day(opts.monday ?? THIS_WEEK),
+    today: day(opts.today ?? TODAY),
     // Lo que resuelve la pantalla para un operario, aunque tenga la cookie «+ borrador».
     viewMode: opts.viewMode ?? resolvePlanningViewMode(Role.OPERARIO, "include_draft"),
     naveScope: opts.naveScope === undefined ? [world.naves.n1.id] : opts.naveScope,
@@ -181,7 +182,37 @@ describe("cola de Mis horas: tareas retrasadas", () => {
     await plan(THIS_WEEK, [{ taskId: cncId, person: "ana", date: "2026-11-30" }]);
     expect((await queueOf("ana")).map((i) => [i.task.id, i.isOverdue])).toEqual([[cncId, false]]);
     // La semana siguiente, sin replanificar, ya es retrasada.
-    expect((await queueOf("ana", { monday: NEXT_WEEK })).map((i) => [i.task.id, i.isOverdue])).toEqual([[cncId, true]]);
+    expect((await queueOf("ana", { today: NEXT_WEEK })).map((i) => [i.task.id, i.isOverdue])).toEqual([[cncId, true]]);
+  });
+
+  it("dentro de la semana también manda la nueva: lo del lunes de Ana pasa a Bea el jueves", async () => {
+    await plan(THIS_WEEK, [
+      { taskId: cncId, person: "ana", date: "2026-11-30" },
+      { taskId: cncId, person: "bea", date: "2026-12-03" },
+    ]);
+    const on = (today: string) => Promise.all([ids("ana", { today }), ids("bea", { today })]);
+    expect(await on("2026-11-30")).toEqual([[cncId], [cncId]]); // el lunes las dos la tienen por delante
+    expect(await on("2026-12-02")).toEqual([[], [cncId]]);
+    expect(await on("2026-12-03")).toEqual([[], [cncId]]); // hoy incluido
+  });
+
+  it("quien conserva una fila de hoy en adelante mantiene también sus franjas pasadas", async () => {
+    await plan(THIS_WEEK, [
+      { taskId: cncId, person: "ana", date: "2026-11-30" },
+      { taskId: cncId, person: "ana", date: "2026-12-03" },
+      { taskId: cncId, person: "bea", date: "2026-12-03", startSlot: 2 },
+    ]);
+    const [item] = await queueOf("ana", { today: "2026-12-02" });
+    expect(item!.isOverdue).toBe(false);
+    expect(item!.slots.map((s) => s.date)).toEqual([day("2026-11-30"), day("2026-12-03")]);
+    expect(await ids("bea", { today: "2026-12-02" })).toEqual([cncId]);
+  });
+
+  it("si la nueva está en borrador, quien la tenía el lunes la sigue viendo", async () => {
+    await plan(THIS_WEEK, [{ taskId: cncId, person: "ana", date: "2026-11-30" }]);
+    await plan(NEXT_WEEK, [{ taskId: cncId, person: "bea" }], PlanningStatus.DRAFT);
+    expect(await ids("ana", { today: "2026-12-02" })).toEqual([cncId]);
+    expect(await ids("ana", { today: "2026-12-02", viewMode: "include_draft" })).toEqual([]);
   });
 
   it("si la cubre un sustituto, la retrasada le sale a él (una vez) y no al titular", async () => {
@@ -223,7 +254,7 @@ describe("cola de Mis horas: tareas retrasadas", () => {
   it("sin ficha de persona no hay cola", async () => {
     await plan(LAST_WEEK, [{ taskId: cncId, person: "ana" }]);
     expect(
-      await loadWorkerQueue(prisma, { personId: null, monday: day(THIS_WEEK), viewMode: "published_only", naveScope: null }),
+      await loadWorkerQueue(prisma, { personId: null, today: day(TODAY), viewMode: "published_only", naveScope: null }),
     ).toEqual([]);
   });
 });
