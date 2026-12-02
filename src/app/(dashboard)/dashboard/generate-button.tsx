@@ -1,7 +1,7 @@
 "use client";
 
 import { handleActionResult, reportMutationError } from "@/lib/mutation-error";
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { Loader2, Sparkles, CheckCircle2, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,6 +31,7 @@ import {
   publishPlanningAction,
   undoPlanningAction,
   startPlanningJobAction,
+  type PublishedWeekToReplan,
 } from "@/features/planning/actions";
 import {
   HORIZON_MODE_OPTIONS,
@@ -51,6 +52,15 @@ export interface GenerateButtonProject {
   id: string;
   name: string;
   pendingHours: number;
+}
+
+/** «S50 (07/12–11/12)»: número de semana y de lunes a viernes, en dd/mm. */
+export function formatPublishedWeek(w: PublishedWeekToReplan): string {
+  const monday = new Date(`${w.weekStart}T00:00:00.000Z`);
+  const friday = new Date(monday.getTime() + 4 * 86_400_000);
+  const ddmm = (d: Date) =>
+    `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+  return `S${w.week} (${ddmm(monday)}–${ddmm(friday)})`;
 }
 
 function buildHorizonMode(
@@ -117,6 +127,10 @@ export function GenerateButton({
   const [undoing, startUndoTransition] = useTransition();
   const [publishing, setPublishing] = useState(false);
   const [undoDialogOpen, setUndoDialogOpen] = useState(false);
+  /** Semanas publicadas posteriores que hay que confirmar antes de regenerar. */
+  const [publishedToConfirm, setPublishedToConfirm] = useState<PublishedWeekToReplan[]>([]);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const confirmButtonRef = useRef<HTMLButtonElement>(null);
   const [includeFutureWeeks, setIncludeFutureWeeks] = useState(true);
   const [horizonKind, setHorizonKind] = useState<HorizonModeKind>("ALL_PROJECTS");
   const [projectId, setProjectId] = useState("");
@@ -166,6 +180,14 @@ export function GenerateButton({
       return;
     }
 
+    startJob();
+  };
+
+  /**
+   * Sin `confirmPublishedWeeks` el servidor no rehace semanas publicadas: devuelve cuáles son y se
+   * piden en el diálogo. Si al confirmar vuelve otra lista, se ha publicado otra entre medias.
+   */
+  const startJob = (confirmPublishedWeeks?: string[]) => {
     startTransition(async () => {
       try {
         const outcome = handleActionResult(
@@ -174,6 +196,7 @@ export function GenerateButton({
             weekStart,
             horizonMode,
             planFromDate,
+            ...(confirmPublishedWeeks ? { confirmPublishedWeeks } : {}),
           }),
         );
         if (!outcome.success) {
@@ -181,19 +204,29 @@ export function GenerateButton({
           return;
         }
 
-        // ponytail: hasta que frontend haga el diálogo de confirmación, se avisa como antes.
         if (!outcome.data.jobId) {
-          toast.error(
-            "Hay plannings publicados en semanas posteriores. Deshaz o regenera esas semanas primero.",
-          );
+          if (confirmPublishedWeeks) {
+            toast.info("Se ha publicado otra semana mientras tanto. Revisa la lista.");
+          }
+          // Dentro de la transición: el diálogo se abre con los botones ya activos (foco en Recalcular).
+          const weeks = outcome.data.publishedWeeks;
+          startTransition(() => {
+            setPublishedToConfirm(weeks);
+            setConfirmOpen(true);
+          });
           return;
         }
+        startTransition(() => setConfirmOpen(false));
         trackJob(outcome.data.jobId);
         toast.info("Generación de planning iniciada");
       } catch (err) {
         toast.error(reportMutationError("Error generando planning", err));
       }
     });
+  };
+
+  const onConfirmPublished = () => {
+    startJob(publishedToConfirm.map((w) => w.weekStart));
   };
 
   const onUndoClick = () => {
@@ -356,6 +389,51 @@ export function GenerateButton({
               {hasFuturePlannings && includeFutureWeeks
                 ? `Deshacer ${futurePlanningWeeks.length + 1} semanas`
                 : "Deshacer"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={confirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !pending) setConfirmOpen(false);
+        }}
+      >
+        <DialogContent className="w-full max-w-md" initialFocus={confirmButtonRef}>
+          <DialogHeader>
+            <DialogTitle>Hay semanas publicadas después</DialogTitle>
+            <DialogDescription>
+              {publishedToConfirm.length === 1
+                ? `${formatPublishedWeek(publishedToConfirm[0])} volverá a borrador y se recalculará. Tendrás que publicarla otra vez. Lo ya fichado no se toca.`
+                : "Estas semanas volverán a borrador y se recalcularán. Tendrás que publicarlas otra vez. Lo ya fichado no se toca."}
+            </DialogDescription>
+          </DialogHeader>
+          {publishedToConfirm.length > 1 && (
+            <ul className="list-inside list-disc text-sm text-muted-foreground">
+              {publishedToConfirm.map((w) => (
+                <li key={w.weekStart}>{formatPublishedWeek(w)}</li>
+              ))}
+            </ul>
+          )}
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              className="h-11"
+              onClick={() => setConfirmOpen(false)}
+              disabled={pending}
+            >
+              Cancelar
+            </Button>
+            <Button
+              ref={confirmButtonRef}
+              type="button"
+              className="h-11 gap-2"
+              onClick={onConfirmPublished}
+              disabled={pending}
+            >
+              {pending ? <Loader2 className="size-4 animate-spin" /> : null}
+              Recalcular
             </Button>
           </div>
         </DialogContent>
