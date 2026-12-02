@@ -44,10 +44,11 @@ async function sessionsOf(userId: string) {
 }
 
 /** La auditoría se escribe con `void`: espera a que aparezca la fila. */
-async function auditRows(outcome: AuditOutcome, count: number) {
+/** Solo las de esta prueba: la auditoría se escribe en segundo plano y la de la anterior puede llegar tarde. */
+async function auditRows(outcome: AuditOutcome, count: number, actorUserId: string) {
   for (let i = 0; i < 50; i++) {
     const rows = await prisma.auditLog.findMany({
-      where: { action: "dev.userSwitch", outcome },
+      where: { action: "dev.userSwitch", outcome, actorUserId },
       orderBy: { createdAt: "asc" },
     });
     if (rows.length >= count) return rows;
@@ -155,7 +156,7 @@ describe("ADMIN", () => {
     await loginAs(world.users.admin.email);
     unwrap(await switchDevUser({ userId: world.users.ana.id }));
 
-    const [row] = await auditRows(AuditOutcome.SUCCESS, 1);
+    const [row] = await auditRows(AuditOutcome.SUCCESS, 1, world.users.admin.id);
     expect(row!.actorUserId).toBe(world.users.admin.id);
     expect(row!.actorRole).toBe(Role.ADMIN);
     expect(row!.entityType).toBe("User");
@@ -171,7 +172,7 @@ describe("ADMIN", () => {
   it("un intento rechazado queda auditado como fallo con quien lo intentó", async () => {
     await loginAs(world.users.ana.email);
     expectFail(await switchDevUser({ userId: world.users.admin.id }));
-    const [row] = await auditRows(AuditOutcome.FAILURE, 1);
+    const [row] = await auditRows(AuditOutcome.FAILURE, 1, world.users.ana.id);
     expect(row!.actorUserId).toBe(world.users.ana.id);
   });
 
