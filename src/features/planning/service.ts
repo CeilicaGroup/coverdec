@@ -12,6 +12,7 @@ import {
 } from "@/generated/prisma";
 import { formatPlanningWarningMessages } from "@/features/planning/format-warnings";
 import {
+  PlanningGenerationError,
   buildUnscheduledPlanningFailure,
   planningErrorFromSolverInfeasible,
 } from "@/features/planning/planning-generation-error";
@@ -225,12 +226,18 @@ export async function generateGlobalPlanning(args: {
   // Sin nada que colocar: es un error salvo que la semana ya tenga trabajo por delante que se
   // conserva o que lo pendiente espere a un responsable (eso es un aviso).
   const keepsUpcomingWork = scope.kept.some((r) => r.date.getTime() >= scope.today.getTime());
-  if (
-    engineInput.tasks.length === 0 &&
-    schedulableAdHocCount === 0 &&
-    !keepsUpcomingWork &&
-    engineInput.blockedTasks.length === 0
-  ) {
+  const waitsForChosen = engineInput.blockedTasks.some((t) => t.cause === "manual");
+  const nothingToPlace =
+    engineInput.tasks.length === 0 && schedulableAdHocCount === 0 && !keepsUpcomingWork && !waitsForChosen;
+  if (nothingToPlace && engineInput.blockedTasks.length > 0) {
+    throw new PlanningGenerationError({
+      summary:
+        "No se ha podido generar planning: ninguna tarea pendiente tiene operario disponible esta semana.",
+      warnings: await formatPlanningWarningMessages(engineInput.blockedTasks),
+      unscheduledHours: deferredHours,
+    });
+  }
+  if (nothingToPlace) {
     throw new Error(
       await buildNoSchedulableTasksMessage({
         deferredHours,
@@ -303,7 +310,7 @@ export async function generateGlobalPlanning(args: {
   const totalUnplaced = result.unscheduledHours + deferredHours;
   if (
     assignmentsCount === 0 &&
-    engineInput.blockedTasks.length === 0 &&
+    !waitsForChosen &&
     totalUnplaced > UNSCHEDULED_FAIL_THRESHOLD_HOURS
   ) {
     throw await buildUnscheduledPlanningFailure({
@@ -417,10 +424,7 @@ export async function generateGlobalPlanning(args: {
       taskId: task.taskId,
       reason: `${task.hours.toFixed(1)}h aplazadas (no caben en esta semana por secado o cadena de procesos)`,
     })),
-    ...engineInput.blockedTasks.map((task) => ({
-      taskId: task.taskId,
-      reason: `${task.hours.toFixed(1)}h sin planificar (espera al responsable elegido a mano de su OT o de un proceso anterior)`,
-    })),
+    ...engineInput.blockedTasks,
     ...adHocUnplacedWarnings(adHocUnplaced),
     ...result.warnings.map((warning) => ({
       taskId: warning.taskId,

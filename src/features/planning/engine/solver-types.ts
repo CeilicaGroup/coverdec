@@ -18,6 +18,13 @@ export interface DeferredPlanningTask {
   hours: number;
 }
 
+/** Pendiente que se queda fuera del solver esta semana y por qué. */
+export interface BlockedPlanningTask extends DeferredPlanningTask {
+  /** «manual»: espera al responsable elegido; «unstaffed»: nadie puede hacerla esta semana. */
+  cause: "manual" | "unstaffed";
+  reason: string;
+}
+
 export interface WorkOrderPipelineEdge {
   predecessorWorkOrderId: string;
   successorWorkOrderId: string;

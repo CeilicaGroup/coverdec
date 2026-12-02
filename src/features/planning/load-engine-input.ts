@@ -30,7 +30,8 @@ import type {
   PersonScheduleDayInput,
   PersonScheduleOverrideInput,
 } from "./engine/slots/person-schedule";
-import type { DeferredPlanningTask, SolverInput } from "./engine/solver-types";
+import type { BlockedPlanningTask, SolverInput } from "./engine/solver-types";
+import { unstaffedReason } from "./unstaffed-tasks";
 import type { WorkOrderPair } from "./pair-work-orders";
 import { clipBusySlots, freeHoursInWeek } from "./person-availability";
 import type { ReplanScope } from "./replan-scope";
@@ -160,8 +161,8 @@ function allowedTaskPersonDayKeys(
 export interface LoadedSolverInput extends SolverInput {
   workOrderNumberById: Map<string, string>;
   naveIdByTaskId: Map<string, string>;
-  /** Pendiente que no se coloca: espera a un responsable elegido a mano que no está disponible. */
-  blockedTasks: DeferredPlanningTask[];
+  /** Pendiente que no va al solver: espera a un responsable elegido o nadie puede hacerla. */
+  blockedTasks: BlockedPlanningTask[];
   /** Avisos sobre quién hace lo pendiente de cada OT. */
   ownerWarnings: string[];
   /** Tareas con procesos posteriores ya colocados antes de esta semana. */
@@ -607,6 +608,7 @@ export async function loadSolverInput(args: {
     weekSchedule,
   );
 
+  const hasRoom = (personId: string) => freeHoursInWeek({ ...weekSchedule, busySlots }, personId) > 0;
   const labelById = new Map(personLabels.map((p) => [p.id, p.iniciales]));
   const { ownerByTask, blockedTaskIds, warnings: ownerWarnings } = chooseOwners({
     tasks: tasksRaw,
@@ -618,8 +620,7 @@ export async function loadSolverInput(args: {
     plannedRows: [...args.scope.outside, ...args.scope.kept, ...args.scope.replaced],
     today,
     isAvailable: (personId, naveId) =>
-      personById.get(personId)?.naveId === naveId &&
-      freeHoursInWeek({ ...weekSchedule, busySlots }, personId) > 0,
+      personById.get(personId)?.naveId === naveId && hasRoom(personId),
     hasSpecialty: (personId, process) => {
       const person = personById.get(personId);
       return (
@@ -631,18 +632,45 @@ export async function loadSolverInput(args: {
     labelOf: (personId) => labelById.get(personId) ?? personId,
   });
 
-  // Lo bloqueado retiene también los procesos siguientes de su cadena.
-  const firstBlockedOrder = new Map<string, number>();
+  // Sin nadie posible esta semana el solver no devuelve nada: se quita y queda sin asignar.
+  const unstaffed = new Map<string, string>();
   for (const t of engineTasksBase) {
-    if (!blockedTaskIds.has(t.id)) continue;
+    if (blockedTaskIds.has(t.id) || deferredPastHorizon.has(t.id)) continue;
+    if (t.requiredWorkers <= 1 && ownerByTask.has(t.id)) continue; // chooseOwners ya miró que pueda
+    const reason = unstaffedReason(t, enginePeople, hasRoom, (id) => labelById.get(id) ?? id);
+    if (reason) unstaffed.set(t.id, reason);
+  }
+
+  // Lo bloqueado retiene también los procesos siguientes de su cadena.
+  const firstBlocked = new Map<string, (typeof engineTasksBase)[number]>();
+  for (const t of engineTasksBase) {
+    if (!blockedTaskIds.has(t.id) && !unstaffed.has(t.id)) continue;
     const chain = taskChainKey(t);
-    firstBlockedOrder.set(chain, Math.min(firstBlockedOrder.get(chain) ?? Infinity, t.order));
+    if (t.order < (firstBlocked.get(chain)?.order ?? Infinity)) firstBlocked.set(chain, t);
   }
   const isBlocked = (t: (typeof engineTasksBase)[number]) =>
-    blockedTaskIds.has(t.id) || t.order > (firstBlockedOrder.get(taskChainKey(t)) ?? Infinity);
-  const blockedTasks = engineTasksBase
-    .filter(isBlocked)
-    .map((t) => ({ taskId: t.id, hours: t.pendingHours }));
+    blockedTaskIds.has(t.id) ||
+    unstaffed.has(t.id) ||
+    t.order > (firstBlocked.get(taskChainKey(t))?.order ?? Infinity);
+  const blockedTasks: BlockedPlanningTask[] = engineTasksBase.filter(isBlocked).map((t) => {
+    const hours = t.pendingHours;
+    const own = unstaffed.get(t.id);
+    if (own) return { taskId: t.id, hours, cause: "unstaffed", reason: own };
+    const first = firstBlocked.get(taskChainKey(t));
+    return blockedTaskIds.has(t.id) || !first || !unstaffed.has(first.id)
+      ? {
+          taskId: t.id,
+          hours,
+          cause: "manual",
+          reason: `${hours.toFixed(1)}h sin planificar (espera al responsable elegido a mano de su OT o de un proceso anterior)`,
+        }
+      : {
+          taskId: t.id,
+          hours,
+          cause: "unstaffed",
+          reason: "sin asignar: espera a un proceso anterior que no tiene operario disponible",
+        };
+  });
 
   const engineTasks: EngineTask[] = engineTasksBase
     .filter((t) => !deferredPastHorizon.has(t.id) && !isBlocked(t))
