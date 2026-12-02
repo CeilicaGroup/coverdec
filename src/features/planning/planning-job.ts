@@ -22,6 +22,7 @@ import { planningHorizonDays } from "./saturday";
 import { getMondayOf } from "@/lib/week";
 import { todayPlanningDate } from "@/features/work-orders/plan-executor-changes";
 import {
+  UnstaffedWeekError,
   isPlanningGenerationError,
   planningErrorFromMessage,
 } from "./planning-generation-error";
@@ -187,6 +188,11 @@ export async function executePlanningJob(jobId: string): Promise<void> {
     let lastCarryOver: string[] = [];
     const otherWarnings = new Set<string>();
     const allWarnings = () => [...lastCarryOver, ...otherWarnings];
+    // Varias semanas: la primera que no puede colocar nada por ausencias se salta y se rehace al
+    // final, vacía; si no se coloca nada en ninguna, el error de la primera y todo intacto.
+    let unstaffedError: UnstaffedWeekError | null = null;
+    let skippedFirstWeek = false;
+    let staleRowIds: string[] = [];
     let totalPendingBefore = 0;
     let projectPendingBefore = 0;
 
@@ -234,14 +240,25 @@ export async function executePlanningJob(jobId: string): Promise<void> {
         result = await generatePlanningAllNaves({
           weekStart: new Date(weekIso),
           replaceDraft: true,
-          clearFutureDrafts: weekIndex === 0 && isMultiWeekMode(horizonMode),
+          clearFutureDrafts: weeksGenerated === 0 && isMultiWeekMode(horizonMode),
           replacePublishedWeeks:
-            weekIndex === 0 ? [...confirmed].map((w) => new Date(`${w}T00:00:00.000Z`)) : [],
+            weeksGenerated === 0 ? [...confirmed].map((w) => new Date(`${w}T00:00:00.000Z`)) : [],
+          excludeRowIds: staleRowIds,
           planFrom: weekIndex === 0 ? "DATE" : "WEEK_START",
           planFromAt: weekIndex === 0 ? planFromDate : currentWeekStart,
           now,
         });
       } catch (err) {
+        if (isMultiWeekMode(horizonMode) && err instanceof UnstaffedWeekError) {
+          log.info({ jobId, weekIso, weekIndex }, "skipping week with nobody available");
+          unstaffedError ??= err;
+          if (weekIndex === 0) {
+            skippedFirstWeek = true;
+            staleRowIds = err.replacedRowIds;
+          }
+          weekIndex += 1;
+          continue;
+        }
         if (weekIndex > 0 && isHorizonEmptyWeekError(err)) {
           const snapshot = await countPendingPlanningHoursAll({
             naveIds,
@@ -310,6 +327,20 @@ export async function executePlanningJob(jobId: string): Promise<void> {
       projectPendingBefore = projectPending;
 
       if (!progress.shouldContinue) break;
+    }
+
+    if (weeksGenerated === 0 && unstaffedError) throw unstaffedError;
+    if (skippedFirstWeek && weeksGenerated > 0) {
+      // Quita de la primera semana lo que ya no vale (la ausente); lo pendiente está en las siguientes.
+      const first = await generatePlanningAllNaves({
+        weekStart: new Date(weekStart),
+        replaceDraft: true,
+        planFrom: "DATE",
+        planFromAt: planFromDate,
+        now,
+        allowNothingToPlace: true,
+      });
+      totalAssignments += first.assignmentsCount;
     }
 
     const jobResult: PlanningJobResult = {

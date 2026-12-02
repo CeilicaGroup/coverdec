@@ -108,4 +108,39 @@ describe("una tarea sin nadie posible no tumba el planning", () => {
     expect(job.warnings.filter((w) => w.includes("sin asignar"))).toEqual([]);
     expect(job.totalUnscheduledHours).toBe(0);
   });
+
+  describe("varias semanas en las que la primera no puede colocar nada", () => {
+    /** Solo queda la lámpara A, con su CNC (Ana) planificado en S, y Ana se va. */
+    async function onlyBlocked(until: Date) {
+      await prisma.task.updateMany({ where: { lampId: free.lampId }, data: { isCompleted: true } });
+      await generate(S, { planFromDate: iso(S) });
+      expect(hours(inWeek(await rowsOf(taskOf(blocked, "CNC").id), S))).toBe(2);
+      await anaAway(until);
+    }
+
+    it("salta a la siguiente y lo de S con la ausente desaparece", async () => {
+      await onlyBlocked(day(S, 4));
+      const job = await generate(S, { mode: { kind: "ALL_PROJECTS" }, planFromDate: iso(S) });
+      const rows = await rowsOf();
+      expect(inWeek(rows, S)).toEqual([]);
+      for (const t of blocked.tasks) {
+        expect(hours(inWeek(ofTask(rows, t.id), NEXT)), t.process).toBeGreaterThanOrEqual(t.estimatedHours);
+      }
+      expect(job.warnings.filter((w) => w.includes("sin asignar"))).toEqual([]);
+      expect(job.totalUnscheduledHours).toBe(0);
+    });
+
+    it("si no puede en ninguna semana del horizonte, error claro y todo intacto", async () => {
+      await onlyBlocked(day(S, 7 * 5));
+      const before = await rowsOf();
+      const plannings = await prisma.planning.findMany({ orderBy: { id: "asc" } });
+      const job = await runJob(S, { mode: { kind: "MONTH" }, planFromDate: iso(S) });
+      expect(job.status).toBe(PlanningJobStatus.FAILED);
+      expect(job.error).toBe(
+        "No se ha podido generar planning: ninguna tarea pendiente tiene operario disponible esta semana.",
+      );
+      expect(await rowsOf()).toEqual(before);
+      expect(await prisma.planning.findMany({ orderBy: { id: "asc" } })).toEqual(plannings);
+    });
+  });
 });

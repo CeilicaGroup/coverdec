@@ -21,6 +21,17 @@ export class PlanningGenerationError extends Error {
   }
 }
 
+/** Nada que colocar esa semana porque lo pendiente no tiene a nadie posible (ausencias, especialidad). */
+export class UnstaffedWeekError extends PlanningGenerationError {
+  constructor(
+    args: ConstructorParameters<typeof PlanningGenerationError>[0],
+    /** Filas de la semana que se habrían sustituido: ya no cuentan si se salta a la siguiente. */
+    readonly replacedRowIds: string[],
+  ) {
+    super(args);
+  }
+}
+
 export function isPlanningGenerationError(
   err: unknown,
 ): err is PlanningGenerationError {

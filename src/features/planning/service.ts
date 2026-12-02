@@ -12,7 +12,7 @@ import {
 } from "@/generated/prisma";
 import { formatPlanningWarningMessages } from "@/features/planning/format-warnings";
 import {
-  PlanningGenerationError,
+  UnstaffedWeekError,
   buildUnscheduledPlanningFailure,
   planningErrorFromSolverInfeasible,
 } from "@/features/planning/planning-generation-error";
@@ -172,6 +172,8 @@ export async function generateGlobalPlanning(args: {
   clearFutureDrafts?: boolean;
   /** Semanas publicadas posteriores que se confirmó rehacer: se borran con los borradores. */
   replacePublishedWeeks?: Date[];
+  /** Rehacer la semana aunque no quede nada que colocar (vacía lo que se sustituye). */
+  allowNothingToPlace?: boolean;
   scope: ReplanScope;
   naves: Array<{ id: string; codigo: string }>;
 }): Promise<GenerateGlobalPlanningResult> {
@@ -230,14 +232,21 @@ export async function generateGlobalPlanning(args: {
   const keepsUpcomingWork = scope.kept.some((r) => r.date.getTime() >= scope.today.getTime());
   const waitsForChosen = engineInput.blockedTasks.some((t) => t.cause === "manual");
   const nothingToPlace =
-    engineInput.tasks.length === 0 && schedulableAdHocCount === 0 && !keepsUpcomingWork && !waitsForChosen;
+    engineInput.tasks.length === 0 &&
+    schedulableAdHocCount === 0 &&
+    !keepsUpcomingWork &&
+    !waitsForChosen &&
+    !args.allowNothingToPlace;
   if (nothingToPlace && engineInput.blockedTasks.length > 0) {
-    throw new PlanningGenerationError({
-      summary:
-        "No se ha podido generar planning: ninguna tarea pendiente tiene operario disponible esta semana.",
-      warnings: await formatPlanningWarningMessages(engineInput.blockedTasks),
-      unscheduledHours: deferredHours,
-    });
+    throw new UnstaffedWeekError(
+      {
+        summary:
+          "No se ha podido generar planning: ninguna tarea pendiente tiene operario disponible esta semana.",
+        warnings: await formatPlanningWarningMessages(engineInput.blockedTasks),
+        unscheduledHours: deferredHours,
+      },
+      scope.replaced.map((row) => row.id),
+    );
   }
   if (nothingToPlace) {
     throw new Error(
@@ -313,6 +322,7 @@ export async function generateGlobalPlanning(args: {
   if (
     assignmentsCount === 0 &&
     !waitsForChosen &&
+    !args.allowNothingToPlace &&
     totalUnplaced > UNSCHEDULED_FAIL_THRESHOLD_HOURS
   ) {
     throw await buildUnscheduledPlanningFailure({

@@ -113,6 +113,8 @@ export async function loadReplanScope(args: {
   clearFutureDrafts?: boolean;
   /** Semanas publicadas posteriores que también se rehacen: no cuentan. */
   replacePublishedWeeks?: Date[];
+  /** Filas de otras semanas que se van a sustituir: no cuentan. */
+  excludeRowIds?: string[];
   now?: Date;
 }): Promise<ReplanScope> {
   const now = args.now ?? new Date();
@@ -165,6 +167,7 @@ export async function loadReplanScope(args: {
               }
             : {}),
         },
+        id: { notIn: args.excludeRowIds ?? [] },
         OR: [
           { date: { gte: recent } },
           { task: { isCompleted: false } },
