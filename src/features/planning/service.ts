@@ -31,6 +31,7 @@ import {
 } from "@/features/planning/validate-assignments";
 import { buildWorkOrderIdByTaskId } from "@/features/work-orders/planning";
 import { applyStoredWorkOrderExecutors } from "@/features/work-orders/apply-work-order-executors";
+import { MANUAL_OWNER_UNAVAILABLE } from "@/features/work-orders/choose-owners";
 import { planningHorizonDays } from "./saturday";
 import { planSupportSlots, solveWithPairs } from "./pair-work-orders";
 import type { EngineAssignment } from "./engine/types";
@@ -408,7 +409,10 @@ export async function generateGlobalPlanning(args: {
   );
 
   // Lo que no cabe esta semana: en varias semanas pasa a la siguiente.
-  const carryOverWarnings = await formatPlanningWarningMessages([
+  const ownerUnavailable = engineInput.ownerWarnings.filter((w) => w.endsWith(MANUAL_OWNER_UNAVAILABLE));
+  const carryOverWarnings = [
+    ...ownerUnavailable,
+    ...(await formatPlanningWarningMessages([
     ...(engineInput.deferredTasks ?? []).map((task) => ({
       taskId: task.taskId,
       reason: `${task.hours.toFixed(1)}h aplazadas (no caben en esta semana por secado o cadena de procesos)`,
@@ -422,7 +426,8 @@ export async function generateGlobalPlanning(args: {
       taskId: warning.taskId,
       reason: warning.reason,
     })),
-  ]);
+  ])),
+  ];
   const warnings = [
     ...carryOverWarnings,
     ...(await formatPlanningWarningMessages(
@@ -431,7 +436,7 @@ export async function generateGlobalPlanning(args: {
         reason: "quedan procesos posteriores ya planificados antes de esta semana; regenera antes la semana en curso",
       })),
     )),
-    ...engineInput.ownerWarnings,
+    ...engineInput.ownerWarnings.filter((w) => !ownerUnavailable.includes(w)),
     ...(await applyStoredWorkOrderExecutors(
       perNave.map((row) => row.planningId),
       new Date(Math.max(scope.cut.getTime(), scope.today.getTime())),

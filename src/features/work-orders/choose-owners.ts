@@ -1,3 +1,7 @@
+/** Aviso de elegido ausente: en varias semanas, lo pendiente pasa a la siguiente. */
+export const MANUAL_OWNER_UNAVAILABLE =
+  "(elegido a mano) no está disponible esta semana; lo pendiente queda sin planificar.";
+
 export interface OwnerTask {
   id: string;
   process: string;
@@ -72,7 +76,7 @@ export function chooseOwners<T extends OwnerTask>(args: ChooseOwnersArgs<T>): Ch
         assign(manual);
       } else {
         for (const task of pending) blockedTaskIds.add(task.id);
-        warn(`${args.labelOf(manual)} (elegido a mano) no está disponible esta semana; lo pendiente queda sin planificar.`);
+        warn(`${args.labelOf(manual)} ${MANUAL_OWNER_UNAVAILABLE}`);
       }
       continue;
     }

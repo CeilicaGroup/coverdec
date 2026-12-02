@@ -200,6 +200,21 @@ describe("el historial de una OT no impide replanificar lo pendiente", () => {
     expect(alone.warnings.join("\n")).toMatch(/OT.*BEA.*no está disponible/);
   });
 
+  it("varias semanas: si el elegido vuelve la semana siguiente, no se avisa de que no está", async () => {
+    const [, b] = await substitution();
+    setClock(WEDNESDAY, 6);
+    await choose(b!, [bea]);
+    await absent(bea, WEDNESDAY, FRIDAY);
+    const job = await generate(S, { mode: { kind: "ALL_PROJECTS" }, planFromDate: iso(WEDNESDAY) });
+    expect(people(inWeek(await rowsOf(ens(b!).id), NEXT))).toEqual([bea]);
+    expect(job.warnings.join("\n")).not.toMatch(/no está disponible/);
+
+    // Ausente todo el horizonte: el aviso sigue.
+    await absent(bea, NEXT, day(NEXT, 7 * 30));
+    const never = await generate(S, { mode: { kind: "ALL_PROJECTS" }, planFromDate: iso(WEDNESDAY) });
+    expect(never.warnings.join("\n")).toMatch(/OT.*BEA.*no está disponible/);
+  });
+
   it("una OT con chapas (dos a la vez) y fichajes de ambos se replanifica para los dos", async () => {
     await prisma.elementTypeProcess.updateMany({ where: { process: "ENSAMBLAJE" }, data: { requiredWorkers: 2 } });
     const [a, b] = await assemblyOnly(["Hotel A", "Hotel B"], 4);
