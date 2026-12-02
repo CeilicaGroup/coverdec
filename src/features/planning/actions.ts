@@ -12,10 +12,8 @@ import {
   publishAllPlanningsForWeek,
   undoPlanningAllNaves,
 } from "@/features/planning/service";
-import {
-  hasPublishedFuturePlanningsAll,
-  isMultiWeekMode,
-} from "@/features/planning/planning-horizon";
+import { isMultiWeekMode, listPublishedFutureWeeks } from "@/features/planning/planning-horizon";
+import { isoWeek } from "@/lib/week";
 import { planningHorizonModeSchema } from "@/features/planning/planning-horizon-schema";
 import { Role } from "@/generated/prisma";
 import {
@@ -105,13 +103,34 @@ const startJobSchema = z.object({
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/)
     .optional(),
+  confirmPublishedWeeks: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).max(60).optional(),
 });
 
+/** Semana posterior publicada que volvería a borrador al regenerar. */
+export interface PublishedWeekToReplan {
+  /** Lunes, aaaa-mm-dd. */
+  weekStart: string;
+  year: number;
+  week: number;
+}
+
+export interface StartPlanningJobResult {
+  /** null: no se ha empezado; hay que confirmar `publishedWeeks` y volver a llamar. */
+  jobId: string | null;
+  publishedWeeks: PublishedWeekToReplan[];
+}
+
+/**
+ * Generar varias semanas rehace también las posteriores. Si alguna está publicada, la primera llamada
+ * no empieza nada y devuelve cuáles; al repetirla con `confirmPublishedWeeks` (las mismas) se rehacen
+ * y quedan en borrador. Si para entonces hay otra publicada que no se confirmó, se vuelve a pedir.
+ */
 export async function startPlanningJobAction(input: {
   weekStart: string;
   horizonMode: z.input<typeof planningHorizonModeSchema>;
   planFromDate?: string;
-}): Promise<ActionResult<{ jobId: string }>> {
+  confirmPublishedWeeks?: string[];
+}): Promise<ActionResult<StartPlanningJobResult>> {
   return runServerAction(
     "planning.startPlanningJob",
     async () => {
@@ -125,6 +144,7 @@ export async function startPlanningJobAction(input: {
       const parsed = startJobSchema.parse(input);
 
       const naveIds = await loadActiveNaveIdsOrdered();
+      let publishedWeeks: string[] = [];
       if (isMultiWeekMode(parsed.horizonMode)) {
         // La misma primera semana que usará el job.
         const anchor = await firstWeekWithDaysLeft(
@@ -132,10 +152,16 @@ export async function startPlanningJobAction(input: {
           naveIds,
           todayPlanningDate(),
         );
-        if (await hasPublishedFuturePlanningsAll(naveIds, anchor)) {
-          throw new Error(
-            "Hay plannings publicados en semanas posteriores. Deshaz o regenera esas semanas primero.",
-          );
+        publishedWeeks = await listPublishedFutureWeeks(naveIds, anchor);
+        const confirmed = new Set(parsed.confirmPublishedWeeks ?? []);
+        if (publishedWeeks.some((w) => !confirmed.has(w))) {
+          return {
+            jobId: null,
+            publishedWeeks: publishedWeeks.map((w) => ({
+              weekStart: w,
+              ...isoWeek(new Date(`${w}T00:00:00.000Z`)),
+            })),
+          };
         }
       }
 
@@ -143,6 +169,7 @@ export async function startPlanningJobAction(input: {
         weekStart: parsed.weekStart,
         horizonMode: parsed.horizonMode,
         planFromDate: parsed.planFromDate,
+        confirmedPublishedWeeks: publishedWeeks,
       });
 
       after(async () => {
@@ -150,16 +177,18 @@ export async function startPlanningJobAction(input: {
       });
 
       revalidatePath("/dashboard", "layout");
-      return { jobId };
+      return { jobId, publishedWeeks: [] };
     },
     (result) => ({
       summary: `Iniciar job de planning asíncrono semana ${input.weekStart}`,
       entityType: "PlanningJob",
-      entityId: result.jobId,
+      entityId: result.jobId ?? undefined,
       metadata: {
         weekStart: input.weekStart,
         horizonMode: input.horizonMode,
         planFromDate: input.planFromDate,
+        confirmPublishedWeeks: input.confirmPublishedWeeks,
+        publishedWeeks: result.publishedWeeks.map((w) => w.weekStart),
       },
     }),
   );

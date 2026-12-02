@@ -111,6 +111,8 @@ export async function loadReplanScope(args: {
   planFromAt?: Date;
   /** Los borradores posteriores se van a borrar: no cuentan. */
   clearFutureDrafts?: boolean;
+  /** Semanas publicadas posteriores que también se rehacen: no cuentan. */
+  replacePublishedWeeks?: Date[];
   now?: Date;
 }): Promise<ReplanScope> {
   const now = args.now ?? new Date();
@@ -152,7 +154,15 @@ export async function loadReplanScope(args: {
           naveId: { in: args.naveIds },
           weekStart: { not: weekStart },
           ...(args.clearFutureDrafts
-            ? { OR: [{ weekStart: { lt: weekStart } }, { status: PlanningStatus.PUBLISHED }] }
+            ? {
+                OR: [
+                  { weekStart: { lt: weekStart } },
+                  {
+                    status: PlanningStatus.PUBLISHED,
+                    weekStart: { notIn: args.replacePublishedWeeks ?? [] },
+                  },
+                ],
+              }
             : {}),
         },
         OR: [

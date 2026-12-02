@@ -170,6 +170,8 @@ export async function generateGlobalPlanning(args: {
   planFromAt?: Date;
   /** Horizonte multisemana: los borradores posteriores no cuentan y se borran al guardar esta semana. */
   clearFutureDrafts?: boolean;
+  /** Semanas publicadas posteriores que se confirmó rehacer: se borran con los borradores. */
+  replacePublishedWeeks?: Date[];
   scope: ReplanScope;
   naves: Array<{ id: string; codigo: string }>;
 }): Promise<GenerateGlobalPlanningResult> {
@@ -356,7 +358,7 @@ export async function generateGlobalPlanning(args: {
         scope,
       });
       if (args.clearFutureDrafts) {
-        await clearFutureDraftPlanningsAll(naveIds, weekStart, tx);
+        await clearFutureDraftPlanningsAll(naveIds, weekStart, tx, args.replacePublishedWeeks);
       }
       await tx.planningAssignment.deleteMany({
         where: { id: { in: scope.replaced.map((row) => row.id) } },

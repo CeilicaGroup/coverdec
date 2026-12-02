@@ -254,7 +254,7 @@ describe("planning de varias semanas: borradores posteriores", () => {
     const { jobId } = unwrap(await start(kind));
     expect(afterJobs).toHaveLength(1);
     await afterJobs[0]!();
-    return prisma.planningJob.findUniqueOrThrow({ where: { id: jobId } });
+    return prisma.planningJob.findUniqueOrThrow({ where: { id: jobId! } });
   }
 
   it.each([failures[0]!, writeFailure])(

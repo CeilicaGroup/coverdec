@@ -19,6 +19,8 @@ export async function generatePlanningAllNaves(args: {
   planFrom?: PlanFrom;
   planFromAt?: Date;
   clearFutureDrafts?: boolean;
+  /** Semanas publicadas posteriores que se confirmó rehacer (solo con `clearFutureDrafts`). */
+  replacePublishedWeeks?: Date[];
   /** Instante real, el mismo para todas las semanas de un mismo job. */
   now?: Date;
 }): Promise<GenerateGlobalPlanningResult> {
@@ -33,6 +35,7 @@ export async function generatePlanningAllNaves(args: {
     planFrom: args.planFrom,
     planFromAt: args.planFromAt,
     clearFutureDrafts: args.clearFutureDrafts,
+    replacePublishedWeeks: args.replacePublishedWeeks,
     now: args.now,
   });
 
@@ -53,6 +56,7 @@ export async function generatePlanningAllNaves(args: {
     planFrom: args.planFrom,
     planFromAt: args.planFromAt,
     clearFutureDrafts: args.clearFutureDrafts,
+    replacePublishedWeeks: args.replacePublishedWeeks,
     scope,
     naves: naves.map((nave) => ({ id: nave.id, codigo: nave.codigo })),
   });

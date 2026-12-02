@@ -877,6 +877,8 @@ model PlanningJob {
   horizonMode Json
   weekStart   DateTime
   planFromDate String?
+  /// Semanas posteriores publicadas (lunes, aaaa-mm-dd) que se confirmó volver a borrador al regenerar.
+  confirmedPublishedWeeks String[] @default([])
   progress    Json?
   result      Json?
   error       String?

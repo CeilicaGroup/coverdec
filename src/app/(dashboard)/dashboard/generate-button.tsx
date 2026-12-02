@@ -181,6 +181,13 @@ export function GenerateButton({
           return;
         }
 
+        // ponytail: hasta que frontend haga el diálogo de confirmación, se avisa como antes.
+        if (!outcome.data.jobId) {
+          toast.error(
+            "Hay plannings publicados en semanas posteriores. Deshaz o regenera esas semanas primero.",
+          );
+          return;
+        }
         trackJob(outcome.data.jobId);
         toast.info("Generación de planning iniciada");
       } catch (err) {

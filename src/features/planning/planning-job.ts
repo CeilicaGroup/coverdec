@@ -7,6 +7,7 @@ import { planningHorizonModeSchema } from "./planning-horizon-schema";
 import { generatePlanningAllNaves } from "./planning-all-naves";
 import {
   addWeeks,
+  listPublishedFutureWeeks,
   countPendingPlanningHoursAll,
   isHorizonEmptyWeekError,
   isMultiWeekMode,
@@ -69,6 +70,8 @@ export async function startPlanningJob(input: {
   weekStart: string;
   horizonMode: PlanningHorizonMode;
   planFromDate?: string;
+  /** Semanas posteriores publicadas que se confirmó volver a borrador. */
+  confirmedPublishedWeeks?: string[];
 }): Promise<string> {
   if (!hasPlanningJobDelegate()) {
     throw new Error(
@@ -97,6 +100,7 @@ export async function startPlanningJob(input: {
       horizonMode: input.horizonMode as never,
       weekStart: new Date(input.weekStart),
       planFromDate: input.planFromDate,
+      confirmedPublishedWeeks: input.confirmedPublishedWeeks ?? [],
     },
   });
 
@@ -154,6 +158,18 @@ export async function executePlanningJob(jobId: string): Promise<void> {
       throw new Error("Esta semana ya ha pasado. Regenera la semana actual.");
     }
     const weekStart = weekIsoFromDate(firstWeek);
+    // La confirmación solo cubre las semanas que se listaron: si se ha publicado otra, se vuelve a pedir.
+    const confirmed = new Set(job.confirmedPublishedWeeks);
+    const assertPublishedConfirmed = async (from: Date) => {
+      if (!isMultiWeekMode(horizonMode)) return;
+      const published = await listPublishedFutureWeeks(naveIds, from);
+      if (published.some((w) => !confirmed.has(w))) {
+        throw new Error(
+          "Se ha publicado otra semana posterior mientras tanto. Vuelve a generar para confirmarla.",
+        );
+      }
+    };
+    await assertPublishedConfirmed(firstWeek);
     // Nada se coloca en el pasado, aunque la fecha elegida sea anterior a hoy.
     const planFromDate = new Date(
       Math.max(
@@ -212,12 +228,15 @@ export async function executePlanningJob(jobId: string): Promise<void> {
         },
       });
 
+      if (weekIndex > 0) await assertPublishedConfirmed(addWeeks(currentWeekStart, -1));
       let result;
       try {
         result = await generatePlanningAllNaves({
           weekStart: new Date(weekIso),
           replaceDraft: true,
           clearFutureDrafts: weekIndex === 0 && isMultiWeekMode(horizonMode),
+          replacePublishedWeeks:
+            weekIndex === 0 ? [...confirmed].map((w) => new Date(`${w}T00:00:00.000Z`)) : [],
           planFrom: weekIndex === 0 ? "DATE" : "WEEK_START",
           planFromAt: weekIndex === 0 ? planFromDate : currentWeekStart,
           now,

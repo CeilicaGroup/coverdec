@@ -263,7 +263,7 @@ describe("semana ya pasada", () => {
     expect(await rowsOf()).toEqual(history);
   });
 
-  it("varias semanas desde una pasada: lo publicado de la actual no lo impide; lo de después, sí", async () => {
+  it("varias semanas desde una pasada: lo publicado de la actual no pide confirmación; lo de después, sí", async () => {
     await planPreviousWeek();
     setClock(WEDNESDAY);
     await generate(S, { planFromDate: iso(WEDNESDAY) });
@@ -274,7 +274,7 @@ describe("semana ya pasada", () => {
 
     const { jobId } = unwrap(await start());
     await afterJobs[0]!();
-    expect(await prisma.planningJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({
+    expect(await prisma.planningJob.findUniqueOrThrow({ where: { id: jobId! } })).toMatchObject({
       status: PlanningJobStatus.COMPLETED,
       error: null,
     });
@@ -285,7 +285,7 @@ describe("semana ya pasada", () => {
     await generate(NEXT);
     await loginAs(world.users.admin.email);
     unwrap(await publishPlanningAction({ weekStart: iso(NEXT) }));
-    expect(expectFail(await start())).toMatch(/publicados en semanas posteriores/);
+    expect(unwrap(await start())).toMatchObject({ jobId: null, publishedWeeks: [{ weekStart: iso(NEXT) }] });
   });
 });
 

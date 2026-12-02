@@ -243,6 +243,25 @@ export async function countPendingPlanningHours(args: {
   return { totalPendingHours, projectPendingHours };
 }
 
+/** Lunes (aaaa-mm-dd) de las semanas publicadas posteriores a `fromWeekStart`. */
+export async function listPublishedFutureWeeks(
+  naveIds: string[],
+  fromWeekStart: Date,
+): Promise<string[]> {
+  if (naveIds.length === 0) return [];
+  const rows = await prisma.planning.findMany({
+    where: {
+      naveId: { in: naveIds },
+      weekStart: { gt: getMondayOf(fromWeekStart) },
+      status: PlanningStatus.PUBLISHED,
+    },
+    select: { weekStart: true },
+    distinct: ["weekStart"],
+    orderBy: { weekStart: "asc" },
+  });
+  return rows.map((r) => r.weekStart.toISOString().slice(0, 10));
+}
+
 export async function hasPublishedFuturePlanningsAll(
   naveIds: string[],
   fromWeekStart: Date,
@@ -263,6 +282,8 @@ export async function clearFutureDraftPlanningsAll(
   naveIds: string[],
   fromWeekStart: Date,
   db: Prisma.TransactionClient = prisma,
+  /** Semanas publicadas que se confirmó rehacer: se borran como los borradores. */
+  replacePublishedWeeks: Date[] = [],
 ): Promise<number> {
   if (naveIds.length === 0) return 0;
   const monday = getMondayOf(fromWeekStart);
@@ -270,7 +291,7 @@ export async function clearFutureDraftPlanningsAll(
     where: {
       naveId: { in: naveIds },
       weekStart: { gt: monday },
-      status: PlanningStatus.DRAFT,
+      OR: [{ status: PlanningStatus.DRAFT }, { weekStart: { in: replacePublishedWeeks } }],
     },
   });
   return result.count;
