@@ -1,7 +1,6 @@
 "use client";
 
 import { useTransition } from "react";
-import { useRouter } from "next/navigation";
 import { Undo2, Users } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -34,7 +33,6 @@ export function DevUserSwitcher({
   currentUserId,
   originalAdmin,
 }: DevUserSwitcherProps) {
-  const router = useRouter();
   const [pending, startTransition] = useTransition();
 
   const onSwitch = (userId: string) => {
@@ -46,9 +44,11 @@ export function DevUserSwitcher({
         toast.error(result.error);
         return;
       }
-      toast.success("Usuario cambiado");
-      router.push(result.data.path);
-      router.refresh();
+      // Recarga entera y pantalla bloqueada mientras: con router.push se veía la
+      // pantalla del usuario anterior, con sus botones activos, hasta 15 s.
+      toast.loading("Cambiando de usuario…");
+      document.body.inert = true;
+      window.location.assign(result.data.path);
     });
   };
 

@@ -113,16 +113,16 @@ describe("GenerateButton con semanas posteriores publicadas", () => {
     expect(trackJob).not.toHaveBeenCalled();
   });
 
-  it("abre con el foco en Recalcular y Escape cancela", async () => {
+  it("abre con el foco en Cancelar y Escape cancela", async () => {
     start.mockResolvedValueOnce({ ok: true, data: { jobId: null, publishedWeeks: [S50] } });
     renderButton();
 
     fireEvent.click(screen.getByRole("button", { name: /Regenerar/ }));
     await screen.findByText("Hay semanas publicadas después");
-    const confirm = screen.getByRole("button", { name: "Recalcular" });
-    await waitFor(() => expect(document.activeElement).toBe(confirm));
+    const cancel = screen.getByRole("button", { name: "Cancelar" });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
 
-    fireEvent.keyDown(confirm, { key: "Escape" });
+    fireEvent.keyDown(cancel, { key: "Escape" });
 
     await waitFor(() => expect(screen.queryByText("Hay semanas publicadas después")).toBeNull());
     expect(start).toHaveBeenCalledTimes(1);

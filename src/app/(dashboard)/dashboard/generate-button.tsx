@@ -130,7 +130,7 @@ export function GenerateButton({
   /** Semanas publicadas posteriores que hay que confirmar antes de regenerar. */
   const [publishedToConfirm, setPublishedToConfirm] = useState<PublishedWeekToReplan[]>([]);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const confirmButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const [includeFutureWeeks, setIncludeFutureWeeks] = useState(true);
   const [horizonKind, setHorizonKind] = useState<HorizonModeKind>("ALL_PROJECTS");
   const [projectId, setProjectId] = useState("");
@@ -208,7 +208,7 @@ export function GenerateButton({
           if (confirmPublishedWeeks) {
             toast.info("Se ha publicado otra semana mientras tanto. Revisa la lista.");
           }
-          // Dentro de la transición: el diálogo se abre con los botones ya activos (foco en Recalcular).
+          // Dentro de la transición: el diálogo se abre con los botones ya activos (foco en Cancelar: un Enter por inercia no despublica).
           const weeks = outcome.data.publishedWeeks;
           startTransition(() => {
             setPublishedToConfirm(weeks);
@@ -399,7 +399,7 @@ export function GenerateButton({
           if (!open && !pending) setConfirmOpen(false);
         }}
       >
-        <DialogContent className="w-full max-w-md" initialFocus={confirmButtonRef}>
+        <DialogContent className="w-full max-w-md" initialFocus={cancelButtonRef}>
           <DialogHeader>
             <DialogTitle>Hay semanas publicadas después</DialogTitle>
             <DialogDescription>
@@ -417,6 +417,7 @@ export function GenerateButton({
           )}
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <Button
+              ref={cancelButtonRef}
               type="button"
               variant="outline"
               className="h-11"
@@ -426,7 +427,6 @@ export function GenerateButton({
               Cancelar
             </Button>
             <Button
-              ref={confirmButtonRef}
               type="button"
               className="h-11 gap-2"
               onClick={onConfirmPublished}

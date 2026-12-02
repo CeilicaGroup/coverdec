@@ -17,6 +17,8 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import type { DevSwitcherState } from "@/features/dev/user-switcher-queries";
 import { DevUserSwitcher } from "@/features/dev/dev-user-switcher";
+import { DEV_SWITCHER_ROLE_LABELS } from "@/features/dev/dev-switcher-labels";
+import type { Role } from "@/generated/prisma";
 
 interface DashboardUserMenuProps {
   user: { id: string; name: string; role: string; email: string };
@@ -77,8 +79,8 @@ export function DashboardUserMenu({
             <div className="space-y-0.5">
               <div className="text-sm font-semibold">{user.name}</div>
               <div className="flex items-center gap-1.5">
-                <Badge variant="outline" className="font-mono text-[10px]">
-                  {user.role}
+                <Badge variant="outline" className="text-[10px]">
+                  {DEV_SWITCHER_ROLE_LABELS[user.role as Role] ?? user.role}
                 </Badge>
                 {devSwitcher && devSwitcher.originalAdmin.id !== user.id ? (
                   <Badge variant="secondary" className="text-[10px]">
