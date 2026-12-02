@@ -17,6 +17,22 @@
 
 Opcional: `LOG_LEVEL` (`info` en producción), `SOLVER_MAX_SECONDS` (límite CP-SAT, default `240` en el servicio Python), `SOLVER_NUM_WORKERS` (hilos de búsqueda OR-Tools, default `4`), `PLANNING_SOLVER_TIMEOUT_MS` (timeout HTTP Node hacia el solver; por defecto `max(240s, SOLVER_MAX_SECONDS + 60s)`).
 
+### Cambio de usuario (`ENABLE_DEV_USER_SWITCHER`)
+
+Con `ENABLE_DEV_USER_SWITCHER=true` (o en `NODE_ENV=development`) un **ADMIN ya autenticado** puede pasar a
+cualquier usuario no-ADMIN sin su contraseña, desde el menú de usuario, para fichar por los operarios. Reglas:
+
+- La sesión nueva guarda en `Session.impersonatedBy` al ADMIN original; desde ella se puede pasar a otro usuario o
+  **Volver** al ADMIN. En cada cambio se relee el ADMIN: si ya no existe, no es ADMIN o está baneado, se rechaza.
+- Nunca se pasa a otro ADMIN ni a un usuario baneado.
+- `/login` no muestra el conmutador ni la lista de usuarios. `POST /api/auth/dev/switch-user` responde 401 sin
+  sesión válida y 403 al resto (variable apagada, sesión sin ADMIN detrás, destino no permitido), con el mismo
+  mensaje.
+- Cada cambio queda en la auditoría (`dev.userSwitch`) a nombre del ADMIN, con el usuario destino y
+  `impersonatedBy` en los metadatos.
+
+Sin la variable (y fuera de desarrollo) el cambio no existe.
+
 ## Desarrollo local
 
 Ver `docker-compose.dev.yml` en la raíz del repositorio (`npm run dev:up`).

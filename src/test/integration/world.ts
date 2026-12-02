@@ -23,7 +23,16 @@ export function resetSession(): void {
 export async function loginAs(email: string): Promise<void> {
   const res = await auth.api.signInEmail({ body: { email, password: PASSWORD }, asResponse: true });
   if (!res.ok) throw new Error(`login failed for ${email}: ${res.status}`);
-  cookie = res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+  useSessionFrom(res);
+}
+
+/** Sigue con la sesión que deja una respuesta de better-auth (sus Set-Cookie no vacíos). */
+export function useSessionFrom(res: Response): void {
+  cookie = res.headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0]!)
+    .filter((c) => c.slice(c.indexOf("=") + 1) !== "")
+    .join("; ");
 }
 
 async function createUser(email: string, name: string, role: Role, personId?: string) {

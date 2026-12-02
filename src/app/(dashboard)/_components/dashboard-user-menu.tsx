@@ -15,23 +15,22 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import type { DevSwitcherUserRow } from "@/features/dev/user-switcher-queries";
+import type { DevSwitcherState } from "@/features/dev/user-switcher-queries";
 import { DevUserSwitcher } from "@/features/dev/dev-user-switcher";
 
 interface DashboardUserMenuProps {
   user: { id: string; name: string; role: string; email: string };
   person: { iniciales: string; color: string } | null;
   compact?: boolean;
-  devUserSwitcherEnabled?: boolean;
-  devSwitcherUsers?: DevSwitcherUserRow[];
+  /** Solo llega para un ADMIN o para el operario que maneja un ADMIN (null para el resto). */
+  devSwitcher?: DevSwitcherState | null;
 }
 
 export function DashboardUserMenu({
   user,
   person,
   compact = false,
-  devUserSwitcherEnabled = false,
-  devSwitcherUsers = [],
+  devSwitcher = null,
 }: DashboardUserMenuProps) {
   const router = useRouter();
 
@@ -81,22 +80,22 @@ export function DashboardUserMenu({
                 <Badge variant="outline" className="font-mono text-[10px]">
                   {user.role}
                 </Badge>
-                {devUserSwitcherEnabled ? (
-                  <Badge variant="secondary" className="font-mono text-[10px]">
-                    DEV
+                {devSwitcher && devSwitcher.originalAdmin.id !== user.id ? (
+                  <Badge variant="secondary" className="text-[10px]">
+                    por {devSwitcher.originalAdmin.name}
                   </Badge>
                 ) : null}
               </div>
             </div>
           </DropdownMenuLabel>
         </DropdownMenuGroup>
-        {devUserSwitcherEnabled ? (
+        {devSwitcher ? (
           <>
             <DropdownMenuSeparator />
             <DevUserSwitcher
-              users={devSwitcherUsers}
+              users={devSwitcher.users}
               currentUserId={user.id}
-              variant="menu"
+              originalAdmin={devSwitcher.originalAdmin}
             />
           </>
         ) : null}

@@ -15,7 +15,7 @@ import {
 } from "./dashboard-nav-config";
 import { DashboardBrand } from "./dashboard-nav";
 import { DashboardUserMenu } from "./dashboard-user-menu";
-import type { DevSwitcherUserRow } from "@/features/dev/user-switcher-queries";
+import type { DevSwitcherState } from "@/features/dev/user-switcher-queries";
 
 interface DashboardTopNavProps {
   user: { id: string; name: string; role: string; email: string };
@@ -28,8 +28,7 @@ interface DashboardTopNavProps {
   onSwitchNave: (naveId: string) => void;
   onOpenMobileMenu?: () => void;
   showMobileMenuButton?: boolean;
-  devUserSwitcherEnabled?: boolean;
-  devSwitcherUsers?: DevSwitcherUserRow[];
+  devSwitcher?: DevSwitcherState | null;
 }
 
 export function DashboardTopNav({
@@ -43,8 +42,7 @@ export function DashboardTopNav({
   onSwitchNave,
   onOpenMobileMenu,
   showMobileMenuButton = false,
-  devUserSwitcherEnabled = false,
-  devSwitcherUsers = [],
+  devSwitcher = null,
 }: DashboardTopNavProps) {
   const pathname = usePathname();
   const isAdmin = userRole === "ADMIN";
@@ -131,8 +129,7 @@ export function DashboardTopNav({
             user={user}
             person={person}
             compact
-            devUserSwitcherEnabled={devUserSwitcherEnabled}
-            devSwitcherUsers={devSwitcherUsers}
+            devSwitcher={devSwitcher}
           />
         </div>
       </div>

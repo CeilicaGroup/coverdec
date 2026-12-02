@@ -66,18 +66,50 @@ describe("switchDevUser guard", { timeout: 60_000 }, () => {
   });
 });
 
-describe("listDevSwitcherUsers guard", { timeout: 60_000 }, () => {
+describe("getDevSwitcherState guard", { timeout: 60_000 }, () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.resetModules();
   });
 
-  it("rejects when switcher is disabled", async () => {
+  it("returns nothing when switcher is disabled", async () => {
     vi.stubEnv("NODE_ENV", "production");
-    const { listDevSwitcherUsers } = await import("@/features/dev/user-switcher-queries");
-    await expect(listDevSwitcherUsers()).rejects.toThrow(
-      "El conmutador de usuario no está disponible.",
-    );
+    vi.stubEnv("ENABLE_DEV_USER_SWITCHER", "");
+    const { getDevSwitcherState } = await import("@/features/dev/user-switcher-queries");
+    expect(await getDevSwitcherState()).toBeNull();
+  });
+});
+
+describe("user switch authority (reglas puras)", () => {
+  const NOW = new Date("2026-12-02T10:00:00Z");
+
+  async function load() {
+    return import("@/lib/user-switch-authority");
+  }
+
+  it("un baneo sin fecha de fin o con fin futuro cuenta como baneado; uno vencido, no", async () => {
+    const { isBannedUser } = await load();
+    expect(isBannedUser({ banned: true, banExpires: null }, NOW)).toBe(true);
+    expect(isBannedUser({ banned: true, banExpires: new Date("2026-12-03T00:00:00Z") }, NOW)).toBe(true);
+    expect(isBannedUser({ banned: true, banExpires: new Date("2026-12-01T00:00:00Z") }, NOW)).toBe(false);
+    expect(isBannedUser({ banned: false, banExpires: null }, NOW)).toBe(false);
+    expect(isBannedUser({ banned: null, banExpires: null }, NOW)).toBe(false);
+  });
+
+  it("el ADMIN puede pasar a cualquier no-ADMIN activo y volver a sí mismo; nunca a otro ADMIN", async () => {
+    const { Role } = await import("@/generated/prisma");
+    const { canSwitchTo } = await load();
+    const user = (id: string, role: (typeof Role)[keyof typeof Role], banned = false) => ({
+      id,
+      role,
+      banned,
+      banExpires: null,
+    });
+    expect(canSwitchTo("adm", user("op", Role.OPERARIO), NOW)).toBe(true);
+    expect(canSwitchTo("adm", user("jefe", Role.JEFE_PRODUCCION), NOW)).toBe(true);
+    expect(canSwitchTo("adm", user("adm", Role.ADMIN), NOW)).toBe(true);
+    expect(canSwitchTo("adm", user("otro", Role.ADMIN), NOW)).toBe(false);
+    expect(canSwitchTo("adm", user("op", Role.OPERARIO, true), NOW)).toBe(false);
   });
 });
 

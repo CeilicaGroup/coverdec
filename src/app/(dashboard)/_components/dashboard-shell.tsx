@@ -7,7 +7,7 @@ import { DashboardBrand, DashboardNav } from "./dashboard-nav";
 import { DashboardTopNav } from "./dashboard-top-nav";
 import { DashboardUserMenu } from "./dashboard-user-menu";
 import type { PlanningViewMode } from "@/features/planning/planning-visibility";
-import type { DevSwitcherUserRow } from "@/features/dev/user-switcher-queries";
+import type { DevSwitcherState } from "@/features/dev/user-switcher-queries";
 
 interface NaveSummary {
   id: string;
@@ -22,8 +22,7 @@ interface DashboardShellProps {
   activeNave: NaveSummary | null;
   assignedNaves?: NaveSummary[];
   planningViewMode?: PlanningViewMode;
-  devUserSwitcherEnabled?: boolean;
-  devSwitcherUsers?: DevSwitcherUserRow[];
+  devSwitcher?: DevSwitcherState | null;
   children: React.ReactNode;
 }
 
@@ -34,8 +33,7 @@ export function DashboardShell({
   activeNave,
   assignedNaves = [],
   planningViewMode = "published_only",
-  devUserSwitcherEnabled = false,
-  devSwitcherUsers = [],
+  devSwitcher = null,
   children,
 }: DashboardShellProps) {
   const router = useRouter();
@@ -66,8 +64,7 @@ export function DashboardShell({
           onSwitchNave={onSwitchNave}
           onOpenMobileMenu={() => setMobileNavOpen(true)}
           showMobileMenuButton
-          devUserSwitcherEnabled={devUserSwitcherEnabled}
-          devSwitcherUsers={devSwitcherUsers}
+          devSwitcher={devSwitcher}
         />
       </header>
 
@@ -94,8 +91,7 @@ export function DashboardShell({
             <DashboardUserMenu
               user={user}
               person={person}
-              devUserSwitcherEnabled={devUserSwitcherEnabled}
-              devSwitcherUsers={devSwitcherUsers}
+              devSwitcher={devSwitcher}
             />
           </div>
         </SheetContent>

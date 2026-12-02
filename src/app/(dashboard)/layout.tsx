@@ -12,8 +12,7 @@ import {
 import { cookies } from "next/headers";
 import { DashboardShell } from "./_components/dashboard-shell";
 import { PushRegistration } from "./_components/push-registration";
-import { isDevUserSwitcherEnabled } from "@/lib/dev-user-switcher";
-import { listDevSwitcherUsers } from "@/features/dev/user-switcher-queries";
+import { getDevSwitcherState } from "@/features/dev/user-switcher-queries";
 
 export const maxDuration = 900;
 
@@ -63,10 +62,8 @@ export default async function DashboardLayout({
         )
       : "published_only";
 
-  const devUserSwitcherEnabled = isDevUserSwitcherEnabled();
-  const devSwitcherUsers = devUserSwitcherEnabled
-    ? await listDevSwitcherUsers()
-    : [];
+  // Solo para un ADMIN o la sesión de un operario abierta por un ADMIN; null para el resto.
+  const devSwitcher = await getDevSwitcherState();
 
   return (
     <DashboardShell
@@ -76,8 +73,7 @@ export default async function DashboardLayout({
       activeNave={activeNave}
       assignedNaves={canSwitchNave ? [] : personNaveList}
       planningViewMode={planningViewMode}
-      devUserSwitcherEnabled={devUserSwitcherEnabled}
-      devSwitcherUsers={devSwitcherUsers}
+      devSwitcher={devSwitcher}
     >
       <PushRegistration />
       {children}

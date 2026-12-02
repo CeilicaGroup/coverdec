@@ -9,6 +9,9 @@ Abre **Operativa → Ayuda** para la guía completa. Este archivo es un resumen 
 1. **Iniciar sesión** con Email y Contraseña → **Entrar**.
 2. **Administrador**: **Selecciona tu nave** → **Entrar** (luego puedes usar **Todas** en el selector de Planning).
 3. Aterrizaje: Operario → **Mis horas**; Jefe/Admin → **Resumen**.
+4. **Cambiar usuario** (solo Administrador, si está activado): tras entrar con su contraseña, el menú de usuario
+   permite pasar a un operario o jefe para fichar por él, y de ahí a otro o **Volver a** sí mismo. No aparece en
+   la pantalla de inicio de sesión.
 
 ## Roles (menú)
 

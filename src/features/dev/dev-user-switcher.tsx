@@ -2,9 +2,8 @@
 
 import { useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Users } from "lucide-react";
+import { Undo2, Users } from "lucide-react";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -26,13 +25,14 @@ import {
 interface DevUserSwitcherProps {
   users: DevSwitcherUserRow[];
   currentUserId?: string;
-  variant?: "menu" | "login";
+  /** ADMIN que abrió la sesión: si se está «haciendo de» otro usuario, se ofrece volver a él. */
+  originalAdmin?: { id: string; name: string };
 }
 
 export function DevUserSwitcher({
   users,
   currentUserId,
-  variant = "menu",
+  originalAdmin,
 }: DevUserSwitcherProps) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
@@ -46,7 +46,7 @@ export function DevUserSwitcher({
         toast.error(result.error);
         return;
       }
-      toast.success("Usuario cambiado (dev)");
+      toast.success("Usuario cambiado");
       router.push(result.data.path);
       router.refresh();
     });
@@ -54,62 +54,33 @@ export function DevUserSwitcher({
 
   if (users.length === 0) return null;
 
+  const canReturnToAdmin = originalAdmin && originalAdmin.id !== currentUserId;
+
   const groups = groupDevSwitcherUsersByRole(users);
   const currentUser = users.find((user) => user.id === currentUserId);
   const currentUserLabel = currentUser
     ? formatDevSwitcherUserLabel(currentUser)
     : null;
 
-  if (variant === "login") {
-    return (
-      <div className="space-y-3 rounded-lg border border-dashed border-amber-500/40 bg-amber-500/5 p-4">
-        <div className="flex items-center gap-2">
-          <Users className="size-4 text-amber-700 dark:text-amber-400" />
-          <span className="text-sm font-medium">Acceso rápido (dev)</span>
-          <Badge variant="outline" className="font-mono text-[10px]">
-            DEV
-          </Badge>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          Cambia de usuario sin contraseña para probar roles. Solo en entornos
-          no productivos.
-        </p>
-        <div className="space-y-3">
-          {groups.map((group) => (
-            <div key={group.role} className="space-y-1.5">
-              <p className="text-xs font-medium text-muted-foreground">
-                {DEV_SWITCHER_ROLE_LABELS[group.role]}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {group.users.map((user) => (
-                  <Button
-                    key={user.id}
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={pending}
-                    onClick={() => onSwitch(user.id)}
-                  >
-                    {formatDevSwitcherUserLabel(user)}
-                  </Button>
-                ))}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-2 px-2 py-1">
       <div className="flex items-center gap-2 px-1">
         <Users className="size-3.5 text-muted-foreground" />
         <span className="text-xs font-medium">Cambiar usuario</span>
-        <Badge variant="outline" className="font-mono text-[10px]">
-          DEV
-        </Badge>
       </div>
+      {canReturnToAdmin ? (
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          className="h-8 w-full text-xs"
+          disabled={pending}
+          onClick={() => onSwitch(originalAdmin.id)}
+        >
+          <Undo2 className="size-3.5" />
+          Volver a {originalAdmin.name}
+        </Button>
+      ) : null}
       <Select
         value={currentUserId ?? ""}
         onValueChange={(userId) => {
