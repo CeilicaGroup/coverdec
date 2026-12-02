@@ -152,6 +152,41 @@ describe("lo vencido y no hecho vuelve a planificarse", () => {
     }
   });
 
+  it("varias semanas: solo avisa de lo que queda sin colocar al final, no de lo que pasó a la semana siguiente", async () => {
+    const big = await createPlannableLamp(world, { name: "Grande", surfaceM2: 40 });
+    setClock(WEDNESDAY, 6);
+    const all = await generate(S, { mode: { kind: "ALL_PROJECTS" }, planFromDate: iso(WEDNESDAY) });
+    expect(all.weeksGenerated).toBeGreaterThan(1);
+    expect(all.totalUnscheduledHours).toBe(0);
+    expect(all.warnings).toEqual([]);
+
+    // Hasta S+1 no cabe todo: lo que queda es lo que no se ha colocado en ninguna semana.
+    const until = await generate(S, {
+      mode: { kind: "UNTIL_DATE", untilIso: iso(NEXT) },
+      planFromDate: iso(WEDNESDAY),
+    });
+    expect(until.weeksGenerated).toBe(2);
+    const rows = from(await rowsOf(), WEDNESDAY);
+    const missing = [...lamp.tasks, ...big.tasks].reduce(
+      (sum, t) => sum + Math.max(0, t.estimatedHours - hours(ofTask(rows, t.id))),
+      0,
+    );
+    expect(missing).toBeGreaterThan(1);
+    expect(until.totalUnscheduledHours).toBeGreaterThanOrEqual(missing - 1e-6);
+    expect(until.totalUnscheduledHours).toBeLessThan(missing + 0.25 * 6);
+    expect(new Set(until.warnings).size).toBe(until.warnings.length);
+    expect(until.warnings.filter((w) => /sin asignar|aplazadas/.test(w)).length).toBeGreaterThan(0);
+    // Ningún aviso de horas sin colocar para lo que sí acabó colocado.
+    const label = { CNC: "CNC", ENSAMBLAJE: "Ensamblaje", PINTURA: "Pintura" } as Record<string, string>;
+    for (const [project, tasks] of [["Hotel Test", lamp.tasks], ["Grande", big.tasks]] as const) {
+      for (const t of tasks) {
+        if (hours(ofTask(rows, t.id)) < t.estimatedHours - 1e-6) continue;
+        const prefix = `${project} · Lámpara A · ${label[t.process]}:`;
+        expect(until.warnings.filter((w) => w.startsWith(prefix)), prefix).toEqual([]);
+      }
+    }
+  });
+
   it("regenerar solo S no duplica lo colocado en S+1 ni adelanta un proceso a su predecesor", async () => {
     await planPreviousWeek();
     setClock(WEDNESDAY);

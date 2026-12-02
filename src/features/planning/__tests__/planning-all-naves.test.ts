@@ -65,6 +65,7 @@ describe("generatePlanningAllNaves", () => {
         },
       ],
       warnings: ["warn-b", "warn-a"],
+      carryOverWarnings: [],
       unscheduledHours: 3,
       assignmentsCount: 15,
       planningIds: ["plan-b", "plan-a"],

@@ -77,6 +77,8 @@ export interface NavePlanningResult extends GeneratedPlanning {
 export interface GenerateGlobalPlanningResult {
   perNave: NavePlanningResult[];
   warnings: string[];
+  /** Parte de `warnings` sobre horas que no caben esta semana y pasan a la siguiente. */
+  carryOverWarnings: string[];
   unscheduledHours: number;
   assignmentsCount: number;
   planningIds: string[];
@@ -405,7 +407,8 @@ export async function generateGlobalPlanning(args: {
     { timeout: PLANNING_WRITE_TX_MS * Math.max(args.naves.length, 1) },
   );
 
-  const rawWarnings = [
+  // Lo que no cabe esta semana: en varias semanas pasa a la siguiente.
+  const carryOverWarnings = await formatPlanningWarningMessages([
     ...(engineInput.deferredTasks ?? []).map((task) => ({
       taskId: task.taskId,
       reason: `${task.hours.toFixed(1)}h aplazadas (no caben en esta semana por secado o cadena de procesos)`,
@@ -414,18 +417,20 @@ export async function generateGlobalPlanning(args: {
       taskId: task.taskId,
       reason: `${task.hours.toFixed(1)}h sin planificar (espera al responsable elegido a mano de su OT o de un proceso anterior)`,
     })),
-    ...engineInput.overtakenTaskIds.map((taskId) => ({
-      taskId,
-      reason: "quedan procesos posteriores ya planificados antes de esta semana; regenera antes la semana en curso",
-    })),
     ...adHocUnplacedWarnings(adHocUnplaced),
     ...result.warnings.map((warning) => ({
       taskId: warning.taskId,
       reason: warning.reason,
     })),
-  ];
+  ]);
   const warnings = [
-    ...(await formatPlanningWarningMessages(rawWarnings)),
+    ...carryOverWarnings,
+    ...(await formatPlanningWarningMessages(
+      engineInput.overtakenTaskIds.map((taskId) => ({
+        taskId,
+        reason: "quedan procesos posteriores ya planificados antes de esta semana; regenera antes la semana en curso",
+      })),
+    )),
     ...engineInput.ownerWarnings,
     ...(await applyStoredWorkOrderExecutors(
       perNave.map((row) => row.planningId),
@@ -445,6 +450,7 @@ export async function generateGlobalPlanning(args: {
   return {
     perNave,
     warnings,
+    carryOverWarnings,
     unscheduledHours: result.unscheduledHours + deferredHours + adHocUnplaced.reduce((a, u) => a + u.hours, 0),
     assignmentsCount,
     planningIds: perNave.map((row) => row.planningId),

@@ -166,8 +166,11 @@ export async function executePlanningJob(jobId: string): Promise<void> {
     let weekIndex = 0;
     let weeksGenerated = 0;
     let totalAssignments = 0;
+    // Lo que no cabe en una semana pasa a la siguiente: de eso solo cuenta lo de la última.
     let totalUnscheduled = 0;
-    const allWarnings: string[] = [];
+    let lastCarryOver: string[] = [];
+    const otherWarnings = new Set<string>();
+    const allWarnings = () => [...lastCarryOver, ...otherWarnings];
     let totalPendingBefore = 0;
     let projectPendingBefore = 0;
 
@@ -204,7 +207,7 @@ export async function executePlanningJob(jobId: string): Promise<void> {
             currentWeekLabel,
             totalAssignments,
             totalUnscheduledHours: totalUnscheduled,
-            warningCount: allWarnings.length,
+            warningCount: allWarnings().length,
           } satisfies PlanningJobProgress,
         },
       });
@@ -258,8 +261,9 @@ export async function executePlanningJob(jobId: string): Promise<void> {
       weeksGenerated += 1;
       weekIndex += 1;
       totalAssignments += result.assignmentsCount;
-      totalUnscheduled += result.unscheduledHours;
-      allWarnings.push(...result.warnings);
+      totalUnscheduled = result.unscheduledHours;
+      lastCarryOver = result.carryOverWarnings;
+      for (const w of result.warnings) if (!lastCarryOver.includes(w)) otherWarnings.add(w);
 
       const snapshot = await countPendingPlanningHoursAll({
         naveIds,
@@ -293,7 +297,7 @@ export async function executePlanningJob(jobId: string): Promise<void> {
       weeksGenerated,
       totalAssignments,
       totalUnscheduledHours: totalUnscheduled,
-      warnings: allWarnings,
+      warnings: allWarnings(),
     };
 
     await prisma.planningJob.update({
@@ -308,7 +312,7 @@ export async function executePlanningJob(jobId: string): Promise<void> {
           currentWeekLabel: "Completado",
           totalAssignments,
           totalUnscheduledHours: totalUnscheduled,
-          warningCount: allWarnings.length,
+          warningCount: allWarnings().length,
         } satisfies PlanningJobProgress,
       },
     });
